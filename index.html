@@ -39,7 +39,7 @@ ol{padding-left:22px;margin:0}li{padding:5px 0;font-size:14px}
 <header><strong>Verra / 发布管理</strong><a id="liveLink" hidden>打开线上项目 ↗</a></header>
 <main>
   <h1 id="project">发布管理</h1>
-  <p class="muted">候选版本先通过检查，再选择手动发布或逐档放量。</p>
+  <p class="muted">选择分支、核对改动和审批，然后分阶段发布。</p>
   <div id="message" role="status"></div>
   <div class="grid">
     <article class="wide">
@@ -51,18 +51,28 @@ ol{padding-left:22px;margin:0}li{padding:5px 0;font-size:14px}
         <div>本档请求 / 5xx<output id="samples">—</output></div>
       </div>
     </article>
-    <article>
-      <h2>构建与发布</h2>
-      <form id="stageForm">
-        <label for="sha">已通过 CI 的 main 提交 SHA</label>
-        <input id="sha" name="sha" pattern="[0-9a-f]{40}" minlength="40" maxlength="40" placeholder="40 位提交 SHA" required>
-        <div class="actions"><button id="stage" type="submit">构建候选版本</button><button class="primary" id="publish" type="button" disabled>发布线上</button></div>
+    <article class="wide">
+      <h2>发布权限</h2>
+      <p id="identity" class="muted">尚未验证 GitHub 身份。发布与回滚仅限业务仓库管理员。</p>
+      <form id="loginForm">
+        <label for="token">GitHub Access Token</label>
+        <input id="token" type="password" autocomplete="off" required>
+        <div class="actions"><button id="login" type="submit">验证身份</button></div>
       </form>
+      <button id="logout" type="button" hidden>退出身份验证</button>
     </article>
     <article>
-      <h2>分阶段放量</h2>
-      <p class="muted">5% → 25% → 50% → 手动发布。推进前检查当前档位的候选请求数和上游错误。</p>
-      <div class="actions"><button id="advance" disabled>推进下一档</button><button id="pause" disabled>暂停放量</button></div>
+      <h2>选择发布分支</h2>
+      <label for="branch">业务仓库分支</label>
+      <select id="branch"><option value="">加载中</option></select>
+      <div class="actions"><button id="refreshBranches" type="button">刷新分支</button><button id="stage" type="button" disabled>构建候选版本</button></div>
+      <p id="review" class="muted">选择分支后查看 PR 改动和审批状态。</p>
+      <a id="prLink" target="_blank" rel="noreferrer" hidden>在 GitHub 查看改动与审批 ↗</a>
+    </article>
+    <article>
+      <h2>发布与分阶段放量</h2>
+      <p class="muted">点击「发布线上」开始 5% 放量。随后按 25%、50% 和全量推进，每档检查候选请求数与上游错误。</p>
+      <div class="actions"><button class="primary" id="publish" type="button" disabled>发布线上 · 5%</button><button id="advance" disabled>推进下一档</button><button id="pause" disabled>暂停放量</button><button id="promote" disabled>全量发布</button></div>
     </article>
     <article>
       <h2>回滚到指定版本</h2>

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Loopback release console. The operator's SSH identity stays on this computer."""
 import argparse
+import base64
 import http.server
+from http.cookies import SimpleCookie
 import json
-import os
 from pathlib import Path
 import re
 import secrets
@@ -12,14 +13,15 @@ import tempfile
 import threading
 import time
 import urllib.error
-import urllib.request
+
+import github_gate as gate
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = ROOT / "projects.local.json"
 SHA = re.compile(r"[0-9a-f]{40}")
 RELEASE = re.compile(r"[0-9a-f]{12}")
 STAGE = re.compile(r"/var/tmp/verra-release\.[A-Za-z0-9]{8}")
-MOVES = {"stage", "advance", "pause", "publish", "rollback"}
+MOVES = {"stage", "advance", "pause", "publish", "promote", "rollback"}
 REQUIRED_JOBS = {"test", "test (/verravoile)"}
 
 
@@ -35,21 +37,13 @@ def ssh(project, remote, **options):
     return command(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", project["ssh"], remote], **options)
 
 
-def api(path):
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "verra-release-manager"}
-    if os.environ.get("VERRA_GITHUB_TOKEN"):
-        headers["Authorization"] = "Bearer " + os.environ["VERRA_GITHUB_TOKEN"]
-    with urllib.request.urlopen(urllib.request.Request("https://api.github.com" + path, headers=headers), timeout=15) as response:
-        return json.load(response)
-
-
-def verify_ci(project, sha):
+def verify_ci(project, sha, token=None):
     base = "/repos/" + project["repository"] + "/actions"
-    result = api(base + "/workflows/ci.yml/runs?event=push&branch=" + project["ref"] + "&head_sha=" + sha)
+    result = gate.api(base + "/workflows/ci.yml/runs?event=push&branch=" + project["ref"] + "&head_sha=" + sha, token)
     runs = result["workflow_runs"]
     if not runs or runs[0]["head_sha"] != sha or runs[0]["conclusion"] != "success":
         raise ValueError("此 main 提交尚未通过 GitHub CI")
-    jobs = api(base + "/runs/" + str(runs[0]["id"]) + "/jobs")["jobs"]
+    jobs = gate.api(base + "/runs/" + str(runs[0]["id"]) + "/jobs", token)["jobs"]
     passed = {job["name"] for job in jobs if job["conclusion"] == "success"}
     if not REQUIRED_JOBS <= passed:
         raise ValueError("默认路径与 /verravoile 必须同时通过 CI")
@@ -69,9 +63,8 @@ def remote(project, action, argument=""):
     return json.loads(result.stdout)
 
 
-def stage(project, sha):
-    if not SHA.fullmatch(sha):
-        raise ValueError("请填写完整的 40 位提交 SHA")
+def stage(project, review, operator, token):
+    sha = review["merge_sha"]
     repo = (ROOT / project["checkout"]).resolve()
     expected = "git@github.com:" + project["repository"] + ".git"
     git = ["git", "-C", str(repo)]
@@ -81,7 +74,7 @@ def stage(project, sha):
     ref = capture(git + ["rev-parse", "origin/" + project["ref"]])
     if sha != ref:
         raise ValueError("新候选版本必须是当前 origin/main。旧版本请使用回滚。")
-    verify_ci(project, sha)
+    verify_ci(project, sha, token)
     state = remote(project, "status")
     if state["stable"] == sha[:12]:
         raise ValueError("该版本已在线上")
@@ -96,21 +89,34 @@ def stage(project, sha):
                 command(git + ["archive", "--format=tar.gz", sha], stdout=stream)
             command(["scp", "-q", "-o", "BatchMode=yes", str(asset),
                      project["ssh"] + ":" + stage_dir + "/source.tar.gz"])
-        return remote(project, "stage", sha + " " + stage_dir)
+        metadata = {"pr": review["number"], "branch": review["branch"], "reviewHead": review["head"],
+                    "reviewers": review["reviewers"], "operator": operator}
+        encoded = base64.urlsafe_b64encode(json.dumps(metadata).encode()).decode().rstrip("=")
+        return remote(project, "stage", " ".join((sha, stage_dir, encoded)))
     finally:
         ssh(project, "rm -f -- " + stage_dir + "/source.tar.gz; rmdir -- " + stage_dir + " 2>/dev/null || true",
             stdout=subprocess.DEVNULL)
 
 
-def execute(project, action, argument):
+def execute(project, action, argument, token):
+    operator = gate.require_admin(project, token)
     if action == "stage":
-        return stage(project, argument)
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", argument):
+            raise ValueError("请先选择带 PR 的分支")
+        review = gate.require_review(project, int(argument), token)
+        return stage(project, review, operator, token)
     if action == "rollback":
         if not RELEASE.fullmatch(argument):
             raise ValueError("请选择服务器上已有的部署版本")
         return remote(project, action, argument)
-    if action not in {"advance", "pause", "publish"} or argument:
+    if action not in {"advance", "pause", "publish", "promote"} or argument:
         raise ValueError("无效的发布操作")
+    if action != "pause":
+        state = remote(project, "status")
+        candidate = next((release for release in state["releases"] if release["id"] == state["candidate"]), None)
+        if not candidate or not candidate.get("pr"):
+            raise ValueError("请先选择已审批的分支并构建候选版本")
+        gate.require_review(project, candidate["pr"], token, candidate)
     return remote(project, action)
 
 
@@ -121,17 +127,18 @@ class Console:
         self.csrf = secrets.token_urlsafe(32)
         self.lock = threading.Lock()
         self.job = None
+        self.sessions = {}
 
-    def start(self, action, value):
+    def start(self, action, value, token):
         with self.lock:
             if self.job and self.job["running"]:
                 raise ValueError("已有发布操作正在执行")
             self.job = {"action": action, "running": True, "message": "正在执行"}
-            threading.Thread(target=self.work, args=(action, value), daemon=True).start()
+            threading.Thread(target=self.work, args=(action, value, token), daemon=True).start()
 
-    def work(self, action, value):
+    def work(self, action, value, token):
         try:
-            state = execute(self.project, action, value)
+            state = execute(self.project, action, value, token)
             result = {"ok": True, "message": "操作完成", "state": state}
         except (ValueError, OSError, subprocess.SubprocessError, urllib.error.URLError) as error:
             print(type(error).__name__, str(error), flush=True)
@@ -145,7 +152,7 @@ def handler_for(console):
         def request_allowed(self):
             return self.headers.get("Host") == console.origin.removeprefix("http://")
 
-        def reply(self, status, body, media="application/json; charset=utf-8"):
+        def reply(self, status, body, media="application/json; charset=utf-8", cookie=None):
             if not isinstance(body, str):
                 body = json.dumps(body, ensure_ascii=False)
             content = body.encode()
@@ -154,9 +161,24 @@ def handler_for(console):
             self.send_header("Content-Length", str(len(content)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
             self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(content)
+
+        def session_key(self):
+            cookies = SimpleCookie()
+            cookies.load(self.headers.get("Cookie", ""))
+            value = cookies.get("verra_operator")
+            return value.value if value else ""
+
+        def token(self):
+            with console.lock:
+                session = console.sessions.get(self.session_key())
+                if session and session["expires"] > time.monotonic():
+                    return session["token"]
+            return None
 
         def do_GET(self):
             if not self.request_allowed():
@@ -166,6 +188,17 @@ def handler_for(console):
                 return self.reply(200, html, "text/html; charset=utf-8")
             if self.path == "/console.js":
                 return self.reply(200, (ROOT / "console.js").read_text(), "text/javascript; charset=utf-8")
+            try:
+                token = self.token()
+                if self.path == "/api/access":
+                    return self.reply(200, gate.actor(console.project, token))
+                if self.path == "/api/branches":
+                    return self.reply(200, gate.selectable_branches(console.project, token))
+                match = re.fullmatch(r"/api/review/([1-9][0-9]{0,9})", self.path)
+                if match:
+                    return self.reply(200, gate.review_status(console.project, int(match[1]), token))
+            except (ValueError, OSError, urllib.error.URLError) as error:
+                return self.reply(502, {"error": "GitHub 检查失败：" + str(error)[:140]})
             if self.path == "/api/status":
                 with console.lock:
                     job = dict(console.job) if console.job else None
@@ -179,7 +212,7 @@ def handler_for(console):
         def do_POST(self):
             if not self.request_allowed() or self.headers.get("Origin") != console.origin or not secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), console.csrf):
                 return self.reply(403, {"error": "请求来源无效"})
-            if self.path != "/api/action" or self.headers.get_content_type() != "application/json":
+            if self.path not in {"/api/action", "/api/login", "/api/logout"} or self.headers.get_content_type() != "application/json":
                 return self.reply(404, {"error": "无效请求"})
             try:
                 size = int(self.headers.get("Content-Length", "0"))
@@ -188,13 +221,33 @@ def handler_for(console):
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError("请求格式无效")
+                if self.path == "/api/login":
+                    token = data.get("token")
+                    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_]{20,300}", token):
+                        raise ValueError("请输入有效的 GitHub Access Token")
+                    identity = gate.actor(console.project, token)
+                    key = secrets.token_urlsafe(32)
+                    with console.lock:
+                        console.sessions = {k: v for k, v in console.sessions.items() if v["expires"] > time.monotonic()}
+                        console.sessions.pop(self.session_key(), None)
+                        console.sessions[key] = {"token": token, "expires": time.monotonic() + 8 * 3600}
+                    return self.reply(200, identity, cookie=f"verra_operator={key}; HttpOnly; SameSite=Strict; Path=/")
+                if self.path == "/api/logout":
+                    with console.lock:
+                        console.sessions.pop(self.session_key(), None)
+                    return self.reply(200, {"ok": True}, cookie="verra_operator=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+                token = self.token()
+                if not token:
+                    return self.reply(403, {"error": "请先验证 GitHub 管理员身份"})
                 action, value = data.get("action"), data.get("value", "")
                 if not isinstance(action, str) or action not in MOVES or not isinstance(value, str):
                     raise ValueError("无效的发布操作")
-                console.start(action, value)
+                console.start(action, value, token)
                 return self.reply(202, {"ok": True})
             except ValueError as error:
                 return self.reply(400, {"error": str(error)})
+            except (OSError, urllib.error.URLError):
+                return self.reply(502, {"error": "GitHub 身份验证失败，请检查令牌的有效期和权限"})
     return Handler
 
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """2.0 production adapter, streamed over the existing operator SSH connection."""
+import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -244,9 +245,14 @@ def start_canary(release):
         raise
 
 
-def stage(state, sha, directory):
+def stage(state, sha, directory, encoded_metadata):
     if not SHA.fullmatch(sha) or not STAGE_PATH.fullmatch(directory):
         raise ValueError("候选提交或暂存目录无效")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,3000}", encoded_metadata):
+        raise ValueError("审批记录无效")
+    metadata = json.loads(base64.urlsafe_b64decode(encoded_metadata + "=" * (-len(encoded_metadata) % 4)))
+    if not isinstance(metadata.get("pr"), int) or metadata["pr"] <= 0 or not SHA.fullmatch(metadata.get("reviewHead", "")):
+        raise ValueError("审批记录无效")
     if state["candidate"]:
         raise ValueError("已有候选版本，请先发布或回滚以结束当前发布")
     short = sha[:12]
@@ -277,7 +283,7 @@ def stage(state, sha, directory):
     assert_migrations_ready(release)
     share_static(RELEASES / state["stable"])
     share_static(release)
-    state["releases"][short] = {"sha": sha, "branch": "main"}
+    state["releases"][short] = {**metadata, "sha": sha}
     event(state, "候选构建完成", short)
     start_canary(release)
     state["releases"][short]["ready"] = True
@@ -394,16 +400,23 @@ def main():
         state = read_state()
         if action == "status" and not args:
             pass
-        elif action == "stage" and len(args) == 2:
+        elif action == "stage" and len(args) == 3:
             stage(state, *args)
         elif action == "advance" and not args:
+            if state["percent"] not in (5, 25):
+                raise ValueError("请先启动发布，或从最高档位切换全量")
             advance(state)
         elif action == "pause" and not args:
             pause(state)
         elif action == "publish" and not args:
+            if state["percent"] != 0:
+                raise ValueError("候选流量已启动，请推进下一档")
+            advance(state)
+        elif action == "promote" and not args:
+            if state["percent"] != STEPS[-1]:
+                raise ValueError("必须先完成 50% 放量")
             release = require_candidate(state)
-            if state["percent"]:
-                check_observation(state)
+            check_observation(state)
             promote(state, release.name, True)
         elif action == "rollback" and len(args) == 1 and RELEASE_ID.fullmatch(args[0]):
             promote(state, args[0], False)

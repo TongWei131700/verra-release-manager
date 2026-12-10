@@ -6,6 +6,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+import github_gate as gate
 import production as prod
 import release_manager as manager
 
@@ -93,7 +94,7 @@ class ConsoleTests(unittest.TestCase):
         sha = "1" * 40
         project = {"repository": "owner/repo", "ref": "main"}
         runs = {"workflow_runs": [{"head_sha": sha, "conclusion": "success", "id": 1, "html_url": "link"}]}
-        with patch.object(manager, "api", side_effect=[runs, {"jobs": [{"name": "test", "conclusion": "success"}]}]):
+        with patch.object(manager.gate, "api", side_effect=[runs, {"jobs": [{"name": "test", "conclusion": "success"}]}]):
             with self.assertRaisesRegex(ValueError, "同时通过"):
                 manager.verify_ci(project, sha)
 
@@ -112,12 +113,75 @@ class ConsoleTests(unittest.TestCase):
                 result = connection.getresponse()
                 self.assertEqual(result.status, 403)
                 result.read()
+            connection.request("POST", "/api/action", json.dumps({"action": "publish"}),
+                               {"Origin": console.origin, "X-CSRF-Token": console.csrf, "Content-Type": "application/json"})
+            result = connection.getresponse()
+            self.assertEqual(result.status, 403)
+            result.read()
             self.assertIsNone(console.job)
         finally:
             connection.close()
             server.shutdown()
             server.server_close()
             worker.join()
+
+
+class ApprovalTests(unittest.TestCase):
+    project = {"repository": "owner/repo", "ref": "main"}
+    head = "1" * 40
+    merge = "2" * 40
+
+    def pull(self):
+        return {"user": {"login": "author"}, "head": {
+            "sha": self.head, "ref": "daily/1", "repo": {"full_name": "owner/repo"},
+        }, "base": {"ref": "main"}, "title": "Change", "html_url": "https://github.com/owner/repo/pull/42",
+            "changed_files": 1, "additions": 1, "deletions": 0, "merged": True, "merge_commit_sha": self.merge}
+
+    def review(self, user, state="APPROVED", commit=None, association="OWNER"):
+        return {"user": {"login": user}, "state": state,
+                "commit_id": commit or self.head, "author_association": association}
+
+    def test_non_admin_cannot_mutate_server(self):
+        with patch.object(gate, "actor", return_value={"login": "writer", "admin": False}), \
+                patch.object(manager, "remote") as remote:
+            for action in manager.MOVES:
+                with self.assertRaisesRegex(ValueError, "管理员"):
+                    manager.execute(self.project, action, "", "token")
+            remote.assert_not_called()
+
+    def test_unreviewed_branch_revision_and_own_approval_are_rejected(self):
+        reviews = [self.review("admin", commit="3" * 40), self.review("author")]
+        with patch.object(gate, "api", return_value=self.pull()), patch.object(gate, "pages", return_value=reviews):
+            with self.assertRaisesRegex(ValueError, "审阅者审批"):
+                gate.require_review(self.project, 42, "token")
+
+    def test_approval_must_match_candidate_and_can_be_withdrawn(self):
+        approval = self.review("admin")
+        with patch.object(gate, "api", return_value=self.pull()), patch.object(gate, "pages", return_value=[approval]):
+            self.assertEqual(gate.require_review(self.project, 42, "token")["reviewers"], ["admin"])
+            with self.assertRaisesRegex(ValueError, "不一致"):
+                gate.require_review(self.project, 42, "token", {"sha": "3" * 40, "reviewHead": self.head})
+        with patch.object(gate, "api", return_value=self.pull()), \
+                patch.object(gate, "pages", return_value=[approval, self.review("admin", "DISMISSED")]):
+            with self.assertRaisesRegex(ValueError, "审阅者审批"):
+                gate.require_review(self.project, 42, "token")
+
+    def test_writer_can_review_but_cannot_publish(self):
+        review = self.review("writer", association="COLLABORATOR")
+        with patch.object(gate, "api", side_effect=[self.pull(), {"permission": "write"}]), \
+                patch.object(gate, "pages", return_value=[review]):
+            self.assertEqual(gate.require_review(self.project, 42, "token")["reviewers"], ["writer"])
+
+    def test_each_production_expansion_checks_review_again(self):
+        candidate = {"id": "222222222222", "pr": 42, "sha": self.merge, "reviewHead": self.head}
+        with patch.object(gate, "require_admin", return_value="admin"), \
+                patch.object(gate, "require_review", side_effect=ValueError("revoked")) as review, \
+                patch.object(manager, "remote", return_value={"candidate": candidate["id"], "releases": [candidate]}) as remote:
+            for action in ("publish", "advance", "promote"):
+                with self.assertRaisesRegex(ValueError, "revoked"):
+                    manager.execute(self.project, action, "", "token")
+            self.assertEqual([item.args[1] for item in remote.call_args_list], ["status"] * 3)
+            self.assertEqual(review.call_count, 3)
 
 
 if __name__ == "__main__":
