@@ -1,0 +1,124 @@
+import http.client
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+import production as prod
+import release_manager as manager
+
+
+class ProductionTests(unittest.TestCase):
+    def test_config_at_each_step(self):
+        for value in (0, 5, 25, 50, 100):
+            with self.subTest(value=value):
+                text = prod.nginx_map(value)
+                self.assertIn("127.0.0.1:3100 backup", text)
+                if value in prod.STEPS:
+                    self.assertIn(f"{value}% verra2_release_canary;", text)
+                else:
+                    target = "stable" if value == 0 else "canary"
+                    self.assertIn(f"default verra2_release_{target};", text)
+        with self.assertRaises(ValueError):
+            prod.nginx_map(42)
+
+    def test_step_sample_gate_counts_upstream_failover(self):
+        with tempfile.TemporaryDirectory() as directory:
+            access = Path(directory) / "access"
+            access.write_text("1.0 verra2_release_canary 200 200\n" * 25 +
+                              "2.0 verra2_release_stable 200 200\n" * 30 +
+                              "3.0 verra2_release_canary 200 200\n" * 19)
+            with patch.object(prod, "ACCESS", access):
+                with self.assertRaisesRegex(ValueError, "至少"):
+                    prod.check_observation({"since": 2})
+                with access.open("a") as stream:
+                    stream.write("3.0 verra2_release_canary 200 502, 200\n")
+                self.assertEqual(prod.metrics(2), {"requests": 20, "errors": 1, "minimum": 20})
+                with self.assertRaisesRegex(ValueError, "5xx"):
+                    prod.check_observation({"since": 2})
+
+    def test_static_sharing_retains_old_files_and_rejects_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / "old/.next/static").mkdir(parents=True)
+            (base / "new/.next/static").mkdir(parents=True)
+            (base / "old/.next/static/old.js").write_text("old version")
+            (base / "new/.next/static/new.js").write_text("new version")
+            with patch.object(prod, "STATIC", base / "shared"):
+                prod.share_static(base / "old")
+                prod.share_static(base / "new")
+                self.assertEqual(sorted(path.name for path in prod.STATIC.iterdir()), ["new.js", "old.js"])
+                (base / "new/.next/static/old.js").write_text("different data")
+                with self.assertRaisesRegex(ValueError, "冲突"):
+                    prod.share_static(base / "new")
+
+    def test_bad_nginx_config_restores_all_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            proxy, route, mapping = [base / name for name in ["proxy", "route", "map"]]
+            proxy.write_text("proxy_pass http://127.0.0.1:3100;\n")
+            route.write_text("location ^~ /verravoile/ {}\n")
+            with patch.multiple(prod, NGINX_PROXY=proxy, NGINX_ROUTE=route, NGINX_MAP=mapping), \
+                    patch.object(prod, "run", side_effect=[ValueError("invalid config"), None, None]):
+                with self.assertRaisesRegex(ValueError, "invalid config"):
+                    prod.configure_traffic(5)
+            self.assertFalse(mapping.exists())
+            self.assertEqual(proxy.read_text(), "proxy_pass http://127.0.0.1:3100;\n")
+            self.assertEqual(route.read_text(), "location ^~ /verravoile/ {}\n")
+
+    def test_release_fails_back_to_previous_pointer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new = "111111111111", "222222222222"
+            (root / new / ".next").mkdir(parents=True)
+            (root / new / ".next/BUILD_ID").touch()
+            state = {"stable": old, "candidate": new, "percent": 5, "since": 1,
+                     "releases": {new: {"ready": True}}}
+            mocks = {key: Mock() for key in ("configure_traffic", "switch_pointer", "run", "assert_migrations_ready",
+                     "share_static", "prepare_stable_cache", "event", "stop_canary")}
+            mocks["healthy"] = Mock(side_effect=ValueError("health failed"))
+            with patch.object(prod, "RELEASES", root), patch.multiple(prod, **mocks):
+                with self.assertRaisesRegex(ValueError, "health failed"):
+                    prod.promote(state, new, True)
+            self.assertEqual([item.args[0] for item in mocks["switch_pointer"].call_args_list], [new, old])
+            self.assertEqual([item.args[0] for item in mocks["configure_traffic"].call_args_list], [100, 0])
+            self.assertEqual(state["stable"], old)
+            self.assertEqual(state["percent"], 0)
+
+
+class ConsoleTests(unittest.TestCase):
+    def test_public_ci_requires_both_jobs(self):
+        sha = "1" * 40
+        project = {"repository": "owner/repo", "ref": "main"}
+        runs = {"workflow_runs": [{"head_sha": sha, "conclusion": "success", "id": 1, "html_url": "link"}]}
+        with patch.object(manager, "api", side_effect=[runs, {"jobs": [{"name": "test", "conclusion": "success"}]}]):
+            with self.assertRaisesRegex(ValueError, "同时通过"):
+                manager.verify_ci(project, sha)
+
+    def test_console_rejects_cross_origin_and_bad_csrf(self):
+        project = {"name": "test", "publicUrl": "https://example.test"}
+        console = manager.Console(project, 0)
+        server = manager.http.server.ThreadingHTTPServer(("127.0.0.1", 0), manager.handler_for(console))
+        console.origin = "http://127.0.0.1:" + str(server.server_port)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        try:
+            for origin, token in (("https://example.test", console.csrf), (console.origin, "wrong")):
+                connection.request("POST", "/api/action", json.dumps({"action": "publish"}),
+                                   {"Origin": origin, "X-CSRF-Token": token, "Content-Type": "application/json"})
+                result = connection.getresponse()
+                self.assertEqual(result.status, 403)
+                result.read()
+            self.assertIsNone(console.job)
+        finally:
+            connection.close()
+            server.shutdown()
+            server.server_close()
+            worker.join()
+
+
+if __name__ == "__main__":
+    unittest.main()

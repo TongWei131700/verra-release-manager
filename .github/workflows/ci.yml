@@ -1,0 +1,23 @@
+name: Test release manager
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m unittest discover -s tests -v
+      - run: node --check console.js
+      - run: |
+          if ! command -v nginx; then
+            sudo apt-get update -qq
+            sudo apt-get install -y nginx
+          fi
+          python3 tests/nginx_smoke.py

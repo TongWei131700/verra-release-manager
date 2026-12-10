@@ -1,0 +1,10 @@
+{
+  "verravoile-2": {
+    "name": "示例项目",
+    "checkout": "../example-app",
+    "repository": "owner/example-app",
+    "ref": "main",
+    "ssh": "example-production",
+    "publicUrl": "https://example.com/verravoile"
+  }
+}
