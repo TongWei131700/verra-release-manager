@@ -1,5 +1,7 @@
 const el = id => document.getElementById(id);
 const csrf = document.querySelector('meta[name=csrf]').content;
+const basePath = document.querySelector('meta[name="base-path"]').content;
+const hosted = document.body.dataset.hosted === "true";
 let state = null;
 let identity = {login: null, admin: false};
 let review = null;
@@ -14,7 +16,7 @@ function message(text, isError = false) {
 }
 
 async function request(path, data) {
-  const response = await fetch(path, data === undefined ? {} : {
+  const response = await fetch(basePath + path, data === undefined ? {} : {
     method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
     body: JSON.stringify(data),
   });
@@ -34,6 +36,8 @@ function controls() {
 }
 
 function renderIdentity() {
+  document.body.dataset.authorized = String(identity.admin);
+  if (hosted && !identity.admin) el('liveLink').hidden = true;
   el('identity').textContent = identity.login
     ? identity.login + (identity.admin ? ' · 业务仓库管理员' : ' · 只读，当前账号无仓库管理员权限')
     : '尚未验证 GitHub 身份。发布与回滚仅限业务仓库管理员。';
@@ -72,7 +76,7 @@ function render(data) {
 }
 
 async function refresh() {
-  if (fetching) return;
+  if (fetching || (hosted && !identity.admin)) return;
   fetching = true;
   try {
     render(await request('/api/status'));
@@ -153,7 +157,7 @@ el('loginForm').addEventListener('submit', async event => {
     identity = await request('/api/login', {token});
     renderIdentity();
     if (!identity.admin) message('身份验证成功。此账号只能查看发布状态。');
-    await loadBranches();
+    await Promise.all([loadBranches(), refresh()]);
   } catch (error) {
     message(error.message, true);
   } finally {
@@ -187,7 +191,9 @@ el('promote').addEventListener('click', () => {
   if (state?.candidate && confirm('将候选版本 ' + state.candidate + ' 全量发布？')) submit('promote');
 });
 
-request('/api/access').then(result => { identity = result; renderIdentity(); }).catch(error => message(error.message, true));
-loadBranches();
-refresh();
+request('/api/access').then(result => {
+  identity = result;
+  renderIdentity();
+  if (!hosted || identity.admin) return Promise.all([loadBranches(), refresh()]);
+}).catch(error => message(error.message, true));
 setInterval(refresh, 4000);

@@ -2,6 +2,7 @@
 """Loopback release console. The operator's SSH identity stays on this computer."""
 import argparse
 import base64
+from contextlib import contextmanager
 import http.server
 from http.cookies import SimpleCookie
 import json
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+from urllib.parse import urlsplit
 
 import github_gate as gate
 
@@ -51,24 +53,57 @@ def verify_ci(project, sha, token=None):
 
 
 def remote(project, action, argument=""):
-    argv = "sudo -n /usr/bin/python3 - " + action
-    if argument:
-        argv += " " + argument
+    argv = ["sudo", "-n", "/usr/bin/python3", "-", action, *argument.split()]
+    options = {"input": (ROOT / "production.py").read_text(), "text": True,
+               "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
     try:
-        result = ssh(project, argv, input=(ROOT / "production.py").read_text(),
-                     text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        result = (command(argv, **options) if project.get("transport") == "local"
+                  else ssh(project, " ".join(argv), **options))
     except subprocess.CalledProcessError as error:
         tail = (error.stderr or "").splitlines()
         raise ValueError(tail[-1][:300] if tail else "服务器发布操作失败") from error
     return json.loads(result.stdout)
 
 
+@contextmanager
+def source_archive(project, git, sha):
+    if project.get("transport") == "local":
+        directory = capture(["mktemp", "-d", "/var/tmp/verra-release.XXXXXXXX"])
+    else:
+        directory = capture(["ssh", "-o", "BatchMode=yes", project["ssh"],
+                             "mktemp -d /var/tmp/verra-release.XXXXXXXX"])
+    if not STAGE.fullmatch(directory):
+        raise ValueError("服务器暂存目录格式无效")
+    try:
+        if project.get("transport") == "local":
+            with (Path(directory) / "source.tar.gz").open("wb") as stream:
+                command(git + ["archive", "--format=tar.gz", sha], stdout=stream)
+        else:
+            with tempfile.TemporaryDirectory() as temporary:
+                asset = Path(temporary) / "source.tar.gz"
+                with asset.open("wb") as stream:
+                    command(git + ["archive", "--format=tar.gz", sha], stdout=stream)
+                command(["scp", "-q", "-o", "BatchMode=yes", str(asset),
+                         project["ssh"] + ":" + directory + "/source.tar.gz"])
+        yield directory
+    finally:
+        if project.get("transport") == "local":
+            (Path(directory) / "source.tar.gz").unlink(missing_ok=True)
+            try:
+                Path(directory).rmdir()
+            except OSError:
+                pass
+        else:
+            ssh(project, "rm -f -- " + directory + "/source.tar.gz; rmdir -- " + directory + " 2>/dev/null || true",
+                stdout=subprocess.DEVNULL)
+
+
 def stage(project, review, operator, token):
     sha = review["merge_sha"]
     repo = (ROOT / project["checkout"]).resolve()
-    expected = "git@github.com:" + project["repository"] + ".git"
+    expected = {prefix + project["repository"] + ".git" for prefix in ("git@github.com:", "https://github.com/")}
     git = ["git", "-C", str(repo)]
-    if capture(git + ["remote", "get-url", "origin"]) != expected:
+    if capture(git + ["remote", "get-url", "origin"]) not in expected:
         raise ValueError("本地项目 origin 与发布配置不一致")
     command(git + ["fetch", "origin", project["ref"]], stdout=subprocess.DEVNULL)
     ref = capture(git + ["rev-parse", "origin/" + project["ref"]])
@@ -78,24 +113,11 @@ def stage(project, review, operator, token):
     state = remote(project, "status")
     if state["stable"] == sha[:12]:
         raise ValueError("该版本已在线上")
-    stage_dir = capture(["ssh", "-o", "BatchMode=yes", project["ssh"],
-                         "mktemp -d /var/tmp/verra-release.XXXXXXXX"])
-    if not STAGE.fullmatch(stage_dir):
-        raise ValueError("服务器暂存目录格式无效")
-    try:
-        with tempfile.TemporaryDirectory() as directory:
-            asset = Path(directory) / "source.tar.gz"
-            with asset.open("wb") as stream:
-                command(git + ["archive", "--format=tar.gz", sha], stdout=stream)
-            command(["scp", "-q", "-o", "BatchMode=yes", str(asset),
-                     project["ssh"] + ":" + stage_dir + "/source.tar.gz"])
+    with source_archive(project, git, sha) as directory:
         metadata = {"pr": review["number"], "branch": review["branch"], "reviewHead": review["head"],
                     "reviewers": review["reviewers"], "operator": operator}
         encoded = base64.urlsafe_b64encode(json.dumps(metadata).encode()).decode().rstrip("=")
-        return remote(project, "stage", " ".join((sha, stage_dir, encoded)))
-    finally:
-        ssh(project, "rm -f -- " + stage_dir + "/source.tar.gz; rmdir -- " + stage_dir + " 2>/dev/null || true",
-            stdout=subprocess.DEVNULL)
+        return remote(project, "stage", " ".join((sha, directory, encoded)))
 
 
 def execute(project, action, argument, token):
@@ -121,9 +143,11 @@ def execute(project, action, argument, token):
 
 
 class Console:
-    def __init__(self, project, port):
+    def __init__(self, project, port, public_origin=None, base_path=""):
         self.project = project
-        self.origin = "http://127.0.0.1:" + str(port)
+        self.origin = public_origin or "http://127.0.0.1:" + str(port)
+        self.base_path = base_path
+        self.hosted = bool(public_origin)
         self.csrf = secrets.token_urlsafe(32)
         self.lock = threading.Lock()
         self.job = None
@@ -150,7 +174,7 @@ class Console:
 def handler_for(console):
     class Handler(http.server.BaseHTTPRequestHandler):
         def request_allowed(self):
-            return self.headers.get("Host") == console.origin.removeprefix("http://")
+            return self.headers.get("Host") == urlsplit(console.origin).netloc
 
         def reply(self, status, body, media="application/json; charset=utf-8", cookie=None):
             if not isinstance(body, str):
@@ -167,6 +191,11 @@ def handler_for(console):
             self.end_headers()
             self.wfile.write(content)
 
+        def route(self):
+            if not self.path.startswith(console.base_path + "/"):
+                return ""
+            return self.path[len(console.base_path):]
+
         def session_key(self):
             cookies = SimpleCookie()
             cookies.load(self.headers.get("Cookie", ""))
@@ -180,26 +209,52 @@ def handler_for(console):
                     return session["token"]
             return None
 
+        def cookie(self, token, expired=False):
+            secure = "; Secure" if console.hosted else ""
+            age = "; Max-Age=0" if expired else ""
+            return f"verra_operator={token}; HttpOnly; SameSite=Strict; Path={console.base_path}/{secure}{age}"
+
+        def hosted_access(self, token):
+            if not console.hosted:
+                return True
+            key = self.session_key()
+            with console.lock:
+                session = console.sessions.get(key)
+                if not token or not session:
+                    return False
+                if session["checked"] + 60 > time.monotonic():
+                    return session["admin"]
+            admin = gate.actor(console.project, token)["admin"]
+            with console.lock:
+                if console.sessions.get(key) is session:
+                    session.update(admin=admin, checked=time.monotonic())
+                    return admin
+            return False
+
         def do_GET(self):
             if not self.request_allowed():
                 return self.reply(403, {"error": "地址无效"})
-            if self.path == "/":
+            route = self.route()
+            if route == "/":
                 html = (ROOT / "index.html").read_text().replace("__CSRF__", console.csrf)
+                html = html.replace("__BASE__", console.base_path).replace("__HOSTED__", str(console.hosted).lower())
                 return self.reply(200, html, "text/html; charset=utf-8")
-            if self.path == "/console.js":
+            if route == "/console.js":
                 return self.reply(200, (ROOT / "console.js").read_text(), "text/javascript; charset=utf-8")
             try:
                 token = self.token()
-                if self.path == "/api/access":
+                if route == "/api/access":
                     return self.reply(200, gate.actor(console.project, token))
-                if self.path == "/api/branches":
+                if route.startswith("/api/") and not self.hosted_access(token):
+                    return self.reply(403, {"error": "请先验证业务仓库管理员身份"})
+                if route == "/api/branches":
                     return self.reply(200, gate.selectable_branches(console.project, token))
-                match = re.fullmatch(r"/api/review/([1-9][0-9]{0,9})", self.path)
+                match = re.fullmatch(r"/api/review/([1-9][0-9]{0,9})", route)
                 if match:
                     return self.reply(200, gate.review_status(console.project, int(match[1]), token))
             except (ValueError, OSError, urllib.error.URLError) as error:
                 return self.reply(502, {"error": "GitHub 检查失败：" + str(error)[:140]})
-            if self.path == "/api/status":
+            if route == "/api/status":
                 with console.lock:
                     job = dict(console.job) if console.job else None
                 try:
@@ -212,7 +267,8 @@ def handler_for(console):
         def do_POST(self):
             if not self.request_allowed() or self.headers.get("Origin") != console.origin or not secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), console.csrf):
                 return self.reply(403, {"error": "请求来源无效"})
-            if self.path not in {"/api/action", "/api/login", "/api/logout"} or self.headers.get_content_type() != "application/json":
+            route = self.route()
+            if route not in {"/api/action", "/api/login", "/api/logout"} or self.headers.get_content_type() != "application/json":
                 return self.reply(404, {"error": "无效请求"})
             try:
                 size = int(self.headers.get("Content-Length", "0"))
@@ -221,23 +277,26 @@ def handler_for(console):
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError("请求格式无效")
-                if self.path == "/api/login":
+                if route == "/api/login":
                     token = data.get("token")
                     if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_]{20,300}", token):
                         raise ValueError("请输入有效的 GitHub Access Token")
                     identity = gate.actor(console.project, token)
+                    if console.hosted and not identity["admin"]:
+                        return self.reply(403, {"error": "此页面仅限业务仓库管理员"})
                     key = secrets.token_urlsafe(32)
                     with console.lock:
                         console.sessions = {k: v for k, v in console.sessions.items() if v["expires"] > time.monotonic()}
                         console.sessions.pop(self.session_key(), None)
-                        console.sessions[key] = {"token": token, "expires": time.monotonic() + 8 * 3600}
-                    return self.reply(200, identity, cookie=f"verra_operator={key}; HttpOnly; SameSite=Strict; Path=/")
-                if self.path == "/api/logout":
+                        console.sessions[key] = {"token": token, "expires": time.monotonic() + 8 * 3600,
+                                                 "admin": identity["admin"], "checked": time.monotonic()}
+                    return self.reply(200, identity, cookie=self.cookie(key))
+                if route == "/api/logout":
                     with console.lock:
                         console.sessions.pop(self.session_key(), None)
-                    return self.reply(200, {"ok": True}, cookie="verra_operator=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+                    return self.reply(200, {"ok": True}, cookie=self.cookie("", expired=True))
                 token = self.token()
-                if not token:
+                if not token or not self.hosted_access(token):
                     return self.reply(403, {"error": "请先验证 GitHub 管理员身份"})
                 action, value = data.get("action"), data.get("value", "")
                 if not isinstance(action, str) or action not in MOVES or not isinstance(value, str):
@@ -258,8 +317,13 @@ if __name__ == "__main__":
     projects = json.loads(CONFIG.read_text())
     parser.add_argument("--project", choices=projects, default="verravoile-2")
     parser.add_argument("--port", type=int, default=3050)
+    parser.add_argument("--public-origin", help="HTTPS origin forwarded by the reverse proxy")
+    parser.add_argument("--base-path", default="")
     args = parser.parse_args()
-    console = Console(projects[args.project], args.port)
+    if args.public_origin and (not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?", args.public_origin)
+                               or not re.fullmatch(r"/[a-z0-9-]+", args.base_path)):
+        parser.error("线上模式需要合法的 HTTPS origin 和独立的 base path")
+    console = Console(projects[args.project], args.port, args.public_origin, args.base_path)
     print(console.origin, flush=True)
     with http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(console)) as server:
         server.serve_forever()

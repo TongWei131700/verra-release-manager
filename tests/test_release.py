@@ -126,6 +126,49 @@ class ConsoleTests(unittest.TestCase):
             worker.join()
 
 
+    def test_hosted_admin_session_and_private_endpoints(self):
+        project = {"name": "test", "publicUrl": "https://example.test"}
+        console = manager.Console(project, 0, "https://example.test", "/releases")
+        server = manager.http.server.ThreadingHTTPServer(("127.0.0.1", 0), manager.handler_for(console))
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        headers = {"Host": "example.test", "Origin": console.origin, "X-CSRF-Token": console.csrf,
+                   "Content-Type": "application/json"}
+        try:
+            for endpoint in ("status", "branches", "review/42"):
+                connection.request("GET", "/releases/api/" + endpoint, headers=headers)
+                result = connection.getresponse()
+                self.assertEqual(result.status, 403)
+                result.read()
+            with patch.object(gate, "actor", return_value={"login": "writer", "admin": False}):
+                connection.request("POST", "/releases/api/login", json.dumps({"token": "x" * 30}), headers)
+                result = connection.getresponse()
+                self.assertEqual(result.status, 403)
+                self.assertIsNone(result.getheader("Set-Cookie"))
+                result.read()
+            with patch.object(gate, "actor", return_value={"login": "admin", "admin": True}):
+                connection.request("POST", "/releases/api/login", json.dumps({"token": "x" * 30}), headers)
+                result = connection.getresponse()
+                self.assertEqual(result.status, 200)
+                cookie = result.getheader("Set-Cookie")
+                self.assertIn("HttpOnly", cookie)
+                self.assertIn("SameSite=Strict", cookie)
+                self.assertIn("Path=/releases/", cookie)
+                self.assertIn("; Secure", cookie)
+                result.read()
+            with patch.object(manager, "remote", return_value={"stable": "abc"}):
+                connection.request("GET", "/releases/api/status", headers={**headers, "Cookie": cookie.split(";")[0]})
+                result = connection.getresponse()
+                self.assertEqual(result.status, 200)
+                self.assertEqual(json.loads(result.read())["state"]["stable"], "abc")
+        finally:
+            connection.close()
+            server.shutdown()
+            server.server_close()
+            worker.join()
+
+
 class ApprovalTests(unittest.TestCase):
     project = {"repository": "owner/repo", "ref": "main"}
     head = "1" * 40

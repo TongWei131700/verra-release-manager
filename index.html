@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf" content="__CSRF__">
+<meta name="base-path" content="__BASE__">
 <title>发布管理 · Verra</title>
 <style>
 :root{color-scheme:light;font-family:system-ui,"PingFang SC",sans-serif;color:#152923;background:#eff3ef}
@@ -17,6 +18,7 @@ h2{font-size:17px;margin:0 0 16px}p{line-height:1.6}small,.muted{color:#51665e}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:20px}
 article{background:#fff;border:1px solid #dce7df;border-radius:16px;padding:22px}
 .wide{grid-column:1/-1}
+body[data-hosted="true"]:not([data-authorized="true"]) [data-operator-only]{display:none}
 .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
 .metrics div{border-radius:10px;background:#f0f5f1;padding:14px;font-size:13px;color:#51665e}
 .metrics output{display:block;margin-top:6px;color:#152923;font-size:19px;word-break:break-word}
@@ -33,16 +35,16 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 ol{padding-left:22px;margin:0}li{padding:5px 0;font-size:14px}
 @media(max-width:640px){.grid{grid-template-columns:1fr}.metrics{grid-template-columns:1fr 1fr}}
 </style>
-<script src="/console.js" defer></script>
+<script src="__BASE__/console.js" defer></script>
 </head>
-<body>
+<body data-hosted="__HOSTED__">
 <header><strong>Verra / 发布管理</strong><a id="liveLink" hidden>打开线上项目 ↗</a></header>
 <main>
   <h1 id="project">发布管理</h1>
-  <p class="muted">选择分支、核对改动和审批，然后分阶段发布。</p>
+  <p class="muted" data-operator-only>选择分支、核对改动和审批，然后分阶段发布。</p>
   <div id="message" role="status"></div>
   <div class="grid">
-    <article class="wide">
+    <article class="wide" data-operator-only>
       <h2>生产状态</h2>
       <div class="metrics">
         <div>线上版本<output id="stable">—</output></div>
@@ -61,7 +63,7 @@ ol{padding-left:22px;margin:0}li{padding:5px 0;font-size:14px}
       </form>
       <button id="logout" type="button" hidden>退出身份验证</button>
     </article>
-    <article>
+    <article data-operator-only>
       <h2>选择发布分支</h2>
       <label for="branch">业务仓库分支</label>
       <select id="branch"><option value="">加载中</option></select>
@@ -69,12 +71,12 @@ ol{padding-left:22px;margin:0}li{padding:5px 0;font-size:14px}
       <p id="review" class="muted">选择分支后查看 PR 改动和审批状态。</p>
       <a id="prLink" target="_blank" rel="noreferrer" hidden>在 GitHub 查看改动与审批 ↗</a>
     </article>
-    <article>
+    <article data-operator-only>
       <h2>发布与分阶段放量</h2>
       <p class="muted">点击「发布线上」开始 5% 放量。随后按 25%、50% 和全量推进，每档检查候选请求数与上游错误。</p>
       <div class="actions"><button class="primary" id="publish" type="button" disabled>发布线上 · 5%</button><button id="advance" disabled>推进下一档</button><button id="pause" disabled>暂停放量</button><button id="promote" disabled>全量发布</button></div>
     </article>
-    <article>
+    <article data-operator-only>
       <h2>回滚到指定版本</h2>
       <form id="rollbackForm">
         <label for="release">已部署的构建</label>
@@ -82,7 +84,7 @@ ol{padding-left:22px;margin:0}li{padding:5px 0;font-size:14px}
         <div class="actions"><button id="rollback" type="submit" disabled>一键回滚</button></div>
       </form>
     </article>
-    <article>
+    <article data-operator-only>
       <h2>发布记录</h2>
       <ol id="history"></ol>
       <p id="empty" class="muted">暂无操作记录。</p>
