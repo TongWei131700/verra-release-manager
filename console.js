@@ -2,6 +2,7 @@ const el = id => document.getElementById(id);
 const csrf = document.querySelector('meta[name=csrf]').content;
 const basePath = document.querySelector('meta[name="base-path"]').content;
 const hosted = document.body.dataset.hosted === "true";
+const githubLoginEnabled = document.body.dataset.githubLogin === "true";
 let state = null;
 let identity = {login: null, admin: false};
 let review = null;
@@ -41,7 +42,8 @@ function renderIdentity() {
   el('identity').textContent = identity.login
     ? identity.login + (identity.admin ? ' · 业务仓库管理员' : ' · 只读，当前账号无仓库管理员权限')
     : '尚未验证 GitHub 身份。发布与回滚仅限业务仓库管理员。';
-  el('loginForm').hidden = Boolean(identity.login);
+  el('login').hidden = Boolean(identity.login) || !githubLoginEnabled;
+  el('loginUnavailable').hidden = Boolean(identity.login) || githubLoginEnabled;
   el('logout').hidden = !identity.login;
   controls();
 }
@@ -148,22 +150,6 @@ async function submit(action, value = '') {
   }
 }
 
-el('loginForm').addEventListener('submit', async event => {
-  event.preventDefault();
-  el('login').disabled = true;
-  const token = el('token').value.trim();
-  el('token').value = '';
-  try {
-    identity = await request('/api/login', {token});
-    renderIdentity();
-    if (!identity.admin) message('身份验证成功。此账号只能查看发布状态。');
-    await Promise.all([loadBranches(), refresh()]);
-  } catch (error) {
-    message(error.message, true);
-  } finally {
-    el('login').disabled = false;
-  }
-});
 el('logout').addEventListener('click', async () => {
   try {
     await request('/api/logout', {});
@@ -190,6 +176,21 @@ el('publish').addEventListener('click', () => {
 el('promote').addEventListener('click', () => {
   if (state?.candidate && confirm('将候选版本 ' + state.candidate + ' 全量发布？')) submit('promote');
 });
+
+const pageUrl = new URL(window.location.href);
+const loginResult = pageUrl.searchParams.get('login');
+const loginErrors = {
+  cancelled: '已取消 GitHub 授权。',
+  denied: '当前 GitHub 账号没有业务仓库管理员权限。',
+  expired: 'GitHub 登录请求已失效，请重新登录。',
+  unavailable: '暂时无法完成 GitHub 登录，请稍后重试。',
+  unconfigured: '管理员尚未配置 GitHub 登录。',
+};
+if (loginResult) {
+  pageUrl.searchParams.delete('login');
+  window.history.replaceState(null, '', pageUrl);
+  if (Object.hasOwn(loginErrors, loginResult)) message(loginErrors[loginResult], true);
+}
 
 request('/api/access').then(result => {
   identity = result;

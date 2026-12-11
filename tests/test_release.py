@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import http.client
 import json
 from pathlib import Path
@@ -5,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import github_gate as gate
 import production as prod
@@ -128,7 +131,8 @@ class ConsoleTests(unittest.TestCase):
 
     def test_hosted_admin_session_and_private_endpoints(self):
         project = {"name": "test", "publicUrl": "https://example.test"}
-        console = manager.Console(project, 0, "https://example.test", "/releases")
+        login = manager.GitHubLogin("test-client-id", "test-client-secret")
+        console = manager.Console(project, 0, "https://example.test", "/releases", login)
         server = manager.http.server.ThreadingHTTPServer(("127.0.0.1", 0), manager.handler_for(console))
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -141,27 +145,76 @@ class ConsoleTests(unittest.TestCase):
                 result = connection.getresponse()
                 self.assertEqual(result.status, 403)
                 result.read()
-            with patch.object(gate, "actor", return_value={"login": "writer", "admin": False}):
-                connection.request("POST", "/releases/api/login", json.dumps({"token": "x" * 30}), headers)
+            def start_login():
+                connection.request("GET", "/releases/auth/github", headers=headers)
                 result = connection.getresponse()
-                self.assertEqual(result.status, 403)
-                self.assertIsNone(result.getheader("Set-Cookie"))
-                result.read()
-            with patch.object(gate, "actor", return_value={"login": "admin", "admin": True}):
-                connection.request("POST", "/releases/api/login", json.dumps({"token": "x" * 30}), headers)
-                result = connection.getresponse()
-                self.assertEqual(result.status, 200)
+                self.assertEqual(result.status, 303)
+                target = urlsplit(result.getheader("Location"))
+                self.assertEqual((target.scheme, target.netloc, target.path),
+                                 ("https", "github.com", "/login/oauth/authorize"))
                 cookie = result.getheader("Set-Cookie")
+                self.assertIn("HttpOnly", cookie)
+                self.assertIn("SameSite=Lax", cookie)
+                self.assertIn("; Secure", cookie)
+                result.read()
+                params = parse_qs(target.query)
+                self.assertEqual(params["redirect_uri"], ["https://example.test/releases/auth/github/callback"])
+                self.assertEqual(params["code_challenge_method"], ["S256"])
+                return params, cookie.split(";", 1)[0]
+
+            def callback(state, cookie=""):
+                connection.request("GET", "/releases/auth/github/callback?" + urlencode({
+                    "state": state, "code": "sample-code",
+                }), headers={**headers, "Cookie": cookie})
+                result = connection.getresponse()
+                self.assertEqual(result.status, 303)
+                result.read()
+                return result
+
+            params, browser_cookie = start_login()
+            state = params["state"][0]
+            with patch.object(manager.GitHubLogin, "exchange") as exchange:
+                self.assertTrue(callback(state).getheader("Location").endswith("login=expired"))
+                self.assertTrue(callback("wrong", browser_cookie).getheader("Location").endswith("login=expired"))
+                exchange.assert_not_called()
+
+            with patch.object(manager.GitHubLogin, "exchange", return_value=("ghu_example", 3600)) as exchange, \
+                    patch.object(gate, "actor", return_value={"login": "writer", "admin": False}):
+                self.assertTrue(callback(state, browser_cookie).getheader("Location").endswith("login=denied"))
+                self.assertTrue(callback(state, browser_cookie).getheader("Location").endswith("login=expired"))
+                exchange.assert_called_once()
+
+            params, browser_cookie = start_login()
+            with patch.object(manager.GitHubLogin, "exchange", return_value=("ghu_example", 3600)) as exchange, \
+                    patch.object(gate, "actor", return_value={"login": "admin", "admin": True}) as actor:
+                result = callback(params["state"][0], browser_cookie)
+                self.assertTrue(result.getheader("Location").endswith("login=success"))
+                actor.assert_called_once_with(project, "ghu_example")
+                redirect, code, verifier = exchange.call_args.args
+                self.assertEqual(redirect, params["redirect_uri"][0])
+                self.assertEqual(code, "sample-code")
+                challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+                self.assertEqual(challenge, params["code_challenge"][0])
+                cookie = next(value for name, value in result.getheaders()
+                              if name == "Set-Cookie" and value.startswith("verra_operator="))
                 self.assertIn("HttpOnly", cookie)
                 self.assertIn("SameSite=Strict", cookie)
                 self.assertIn("Path=/releases/", cookie)
                 self.assertIn("; Secure", cookie)
-                result.read()
+                self.assertNotIn("ghu_example", cookie)
             with patch.object(manager, "remote", return_value={"stable": "abc"}):
                 connection.request("GET", "/releases/api/status", headers={**headers, "Cookie": cookie.split(";")[0]})
                 result = connection.getresponse()
                 self.assertEqual(result.status, 200)
                 self.assertEqual(json.loads(result.read())["state"]["stable"], "abc")
+            connection.request("POST", "/releases/api/logout", "{}", headers={**headers, "Cookie": cookie.split(";")[0]})
+            result = connection.getresponse()
+            self.assertEqual(result.status, 200)
+            result.read()
+            connection.request("GET", "/releases/api/status", headers={**headers, "Cookie": cookie.split(";")[0]})
+            result = connection.getresponse()
+            self.assertEqual(result.status, 403)
+            result.read()
         finally:
             connection.close()
             server.shutdown()
