@@ -115,13 +115,35 @@ def verified_source(project, sha, token=None):
     return git
 
 
+@contextmanager
+def actions_source(sha):
+    directory = capture(["mktemp", "-d", "/var/tmp/verra-release.XXXXXXXX"])
+    if not STAGE.fullmatch(directory):
+        raise ValueError("服务器暂存目录格式无效")
+    folder = Path(directory)
+    archive = folder / "source.tar.gz"
+    try:
+        command(["curl", "--fail", "--silent", "--show-error", "--location",
+                 "--retry", "2", "--retry-max-time", "100", "--max-time", "45",
+                 "--output", str(archive), f"https://codeload.github.com/{actions.REPOSITORY}/tar.gz/{sha}"])
+        yield directory
+    except subprocess.CalledProcessError as error:
+        raise ValueError("无法从 GitHub 下载已通过 CI 的提交归档") from error
+    finally:
+        archive.unlink(missing_ok=True)
+        folder.rmdir()
+
+
 def deploy_from_actions(project, run_id, attempt, sha):
     actions.require_owner_run(run_id, attempt, sha)
-    git = verified_source(project, sha)
+    ref = gate.api(f"/repos/{actions.REPOSITORY}/git/ref/heads/main")
+    if ref["object"]["sha"] != sha:
+        raise ValueError("只允许部署当前 main 提交")
+    verify_ci(project, sha)
     state = remote(project, "status")
     if state["stable"] == sha[:12]:
         return remote(project, "verify-actions", sha)
-    with source_archive(project, git, sha) as directory:
+    with actions_source(sha) as directory:
         metadata = {"branch": "main", "actionsRun": run_id, "actionsAttempt": attempt}
         encoded = base64.urlsafe_b64encode(json.dumps(metadata).encode()).decode().rstrip("=")
         return remote(project, "deploy-actions", " ".join((sha, directory, encoded)))
