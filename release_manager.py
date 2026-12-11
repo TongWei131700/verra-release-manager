@@ -18,6 +18,7 @@ import urllib.error
 from urllib.parse import parse_qs, urlsplit
 
 import github_gate as gate
+import github_actions as actions
 from github_login import GitHubLogin
 
 ROOT = Path(__file__).resolve().parent
@@ -100,8 +101,7 @@ def source_archive(project, git, sha):
                 stdout=subprocess.DEVNULL)
 
 
-def stage(project, review, operator, token):
-    sha = review["merge_sha"]
+def verified_source(project, sha, token=None):
     repo = (ROOT / project["checkout"]).resolve()
     expected = {prefix + project["repository"] + ".git" for prefix in ("git@github.com:", "https://github.com/")}
     git = ["git", "-C", str(repo)]
@@ -112,6 +112,24 @@ def stage(project, review, operator, token):
     if sha != ref:
         raise ValueError("新候选版本必须是当前 origin/main。旧版本请使用回滚。")
     verify_ci(project, sha, token)
+    return git
+
+
+def deploy_from_actions(project, run_id, attempt, sha):
+    actions.require_owner_run(run_id, attempt, sha)
+    git = verified_source(project, sha)
+    state = remote(project, "status")
+    if state["stable"] == sha[:12]:
+        return remote(project, "verify-actions", sha)
+    with source_archive(project, git, sha) as directory:
+        metadata = {"branch": "main", "actionsRun": run_id, "actionsAttempt": attempt}
+        encoded = base64.urlsafe_b64encode(json.dumps(metadata).encode()).decode().rstrip("=")
+        return remote(project, "deploy-actions", " ".join((sha, directory, encoded)))
+
+
+def stage(project, review, operator, token):
+    sha = review["merge_sha"]
+    git = verified_source(project, sha, token)
     state = remote(project, "status")
     if state["stable"] == sha[:12]:
         raise ValueError("该版本已在线上")
@@ -156,23 +174,46 @@ class Console:
         self.sessions = {}
         self.github_login = github_login
         self.login_attempts = {}
+        self.actions_jobs = {}
 
     def start(self, action, value, token):
         with self.lock:
-            if self.job and self.job["running"]:
-                raise ValueError("已有发布操作正在执行")
-            self.job = {"action": action, "running": True, "message": "正在执行"}
-            threading.Thread(target=self.work, args=(action, value, token), daemon=True).start()
+            self.start_job({"action": action}, execute, self.project, action, value, token)
 
-    def work(self, action, value, token):
+    def start_job(self, job, operation, *args):
+        if self.job and self.job["running"]:
+            raise ValueError("已有发布操作正在执行")
+        job.update(running=True, message="正在执行")
+        self.job = job
+        threading.Thread(target=self.work, args=(job, operation, args), daemon=True).start()
+
+    def start_actions(self, key):
+        with self.lock:
+            if key in self.actions_jobs:
+                return self.actions_result(key)
+            job = {"action": "actions-deploy"}
+            self.start_job(job, deploy_from_actions, self.project, *key)
+            self.actions_jobs[key] = job
+            if len(self.actions_jobs) > 30:
+                del self.actions_jobs[next(iter(self.actions_jobs))]
+            return self.actions_result(key)
+
+    def actions_result(self, key):
+        job = self.actions_jobs.get(key)
+        if job is None:
+            raise ValueError("未找到此 GitHub Actions 部署")
+        return {field: job[field] for field in ("running", "message", "ok") if field in job}
+
+    def work(self, job, operation, args):
         try:
-            state = execute(self.project, action, value, token)
-            result = {"ok": True, "message": "操作完成", "state": state}
+            state = operation(*args)
+            result = {"ok": True, "message": "部署完成，线上验收通过" if job["action"] == "actions-deploy" else "操作完成",
+                      "state": state}
         except (ValueError, OSError, subprocess.SubprocessError, urllib.error.URLError) as error:
             print(type(error).__name__, str(error), flush=True)
             result = {"ok": False, "message": str(error)[:400]}
         with self.lock:
-            self.job.update(result, running=False)
+            job.update(result, running=False)
 
 
 def handler_for(console):
@@ -289,6 +330,9 @@ def handler_for(console):
                 return self.login_result("unavailable")
             if console.hosted and not identity["admin"]:
                 return self.login_result("denied")
+            self.login_result("success", self.new_session(token, lifetime, identity))
+
+        def new_session(self, token, lifetime, identity):
             now = time.monotonic()
             key = secrets.token_urlsafe(32)
             with console.lock:
@@ -300,7 +344,7 @@ def handler_for(console):
                 console.sessions[key] = {
                     "token": token, "expires": now + lifetime, "admin": identity["admin"], "checked": now,
                 }
-            self.login_result("success", self.cookie(key))
+            return self.cookie(key)
 
         def hosted_access(self, token):
             if not console.hosted:
@@ -319,10 +363,29 @@ def handler_for(console):
                     return admin
             return False
 
+        def actions_request(self, start):
+            if (not console.hosted or console.project.get("transport") != "local"
+                    or console.project.get("repository") != actions.REPOSITORY):
+                return self.reply(404, {"error": "页面不存在"})
+            try:
+                key = actions.identity(self.headers.get("Authorization", ""))
+            except (ValueError, OSError):
+                return self.reply(403, {"error": "GitHub Actions 身份校验失败"})
+            try:
+                if start:
+                    return self.reply(202, console.start_actions(key))
+                with console.lock:
+                    result = console.actions_result(key)
+                return self.reply(200, result)
+            except ValueError as error:
+                return self.reply(409 if start else 404, {"error": str(error)})
+
         def do_GET(self):
             if not self.request_allowed():
                 return self.reply(403, {"error": "地址无效"})
             route = self.route()
+            if route == "/api/actions/deploy":
+                return self.actions_request(False)
             if route == "/auth/github":
                 return self.start_github_login()
             if route == "/auth/github/callback":
@@ -358,10 +421,12 @@ def handler_for(console):
             return self.reply(404, {"error": "页面不存在"})
 
         def do_POST(self):
+            if self.request_allowed() and self.route() == "/api/actions/deploy":
+                return self.actions_request(True)
             if not self.request_allowed() or self.headers.get("Origin") != console.origin or not secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), console.csrf):
                 return self.reply(403, {"error": "请求来源无效"})
             route = self.route()
-            if route not in {"/api/action", "/api/logout"} or self.headers.get_content_type() != "application/json":
+            if route not in {"/api/action", "/api/login", "/api/logout"} or self.headers.get_content_type() != "application/json":
                 return self.reply(404, {"error": "无效请求"})
             try:
                 size = int(self.headers.get("Content-Length", "0"))
@@ -370,6 +435,16 @@ def handler_for(console):
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError("请求格式无效")
+                if route == "/api/login":
+                    if console.github_login:
+                        return self.reply(404, {"error": "请使用 GitHub 登录"})
+                    token = data.get("token")
+                    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_]{20,300}", token):
+                        raise ValueError("请输入有效的 GitHub Access Token")
+                    identity = gate.actor(console.project, token)
+                    if console.hosted and not identity["admin"]:
+                        return self.reply(403, {"error": "此页面仅限业务仓库管理员"})
+                    return self.reply(200, identity, cookie=self.new_session(token, 8 * 3600, identity))
                 if route == "/api/logout":
                     with console.lock:
                         console.sessions.pop(self.session_key(), None)
