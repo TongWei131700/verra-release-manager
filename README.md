@@ -20,7 +20,14 @@
 4. 管理员点击「发布线上」开始 5% 放量，再手动推进 **25% → 50% → 全量发布**。每档至少观察 20 个候选请求，出现候选上游 5xx 时停止推进。可暂停至 0%。
 5. 从已部署构建中选择目标并回滚。存在候选时，选择当前线上版本也可取消未完成的发布。
 
-在面板里使用自己的 GitHub 令牌验证身份。可为业务仓库创建细粒度令牌，只读权限需覆盖 **Metadata、Pull requests、Actions**。令牌只在本机服务内存里保存最长八小时，浏览器保留不透明的会话标识。生产操作时服务重新检查操作者是否是业务仓库管理员。开始放量、推进及全量发布还会重新核对候选版本绑定的 PR 审批。GitHub 网页登录不会自动授权本机面板。
+## 配置 GitHub 登录
+
+1. 在 GitHub 注册仅供本账号安装的 **GitHub App**，填写管理器的首页地址和回调地址。生产回调地址为 `https://www.europewedding.cn/verravoile-release/auth/github/callback`。本机模式可另外配置 `http://127.0.0.1:3050/auth/github/callback`。
+2. 禁用 Webhook。仓库权限只需 **Metadata、Pull requests、Actions** 读取权限。把 App 仅安装到用于发布的业务仓库 `TongWei131700/verra-voile-v2-frontend`。
+3. 为发布管理器服务设置 `VERRA_GITHUB_APP_CLIENT_ID` 和 `VERRA_GITHUB_APP_CLIENT_SECRET`，然后重启发布管理器。生产部署将密钥放在仅服务可读取的环境文件里。反向代理应避免把登录回调的查询字符串记入访问日志。
+4. 打开面板并点击「使用 GitHub 登录」。生产入口仍要求登录账号具有业务仓库管理员权限。登录不改变 PR 审批与放量要求。
+
+GitHub App 签发的用户令牌只保存在管理器服务内存里，会话最多八小时。GitHub 密码和二次验证码只在 GitHub 页面输入。线上模式不会在缺少 GitHub App 配置时开放发布操作。
 
 ## 运行边界
 

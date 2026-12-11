@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import http.server
 from http.cookies import SimpleCookie
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -14,9 +15,10 @@ import tempfile
 import threading
 import time
 import urllib.error
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import github_gate as gate
+from github_login import GitHubLogin
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = ROOT / "projects.local.json"
@@ -143,7 +145,7 @@ def execute(project, action, argument, token):
 
 
 class Console:
-    def __init__(self, project, port, public_origin=None, base_path=""):
+    def __init__(self, project, port, public_origin=None, base_path="", github_login=None):
         self.project = project
         self.origin = public_origin or "http://127.0.0.1:" + str(port)
         self.base_path = base_path
@@ -152,6 +154,8 @@ class Console:
         self.lock = threading.Lock()
         self.job = None
         self.sessions = {}
+        self.github_login = github_login
+        self.login_attempts = {}
 
     def start(self, action, value, token):
         with self.lock:
@@ -176,6 +180,9 @@ def handler_for(console):
         def request_allowed(self):
             return self.headers.get("Host") == urlsplit(console.origin).netloc
 
+        def log_request(self, code="-", size="-"):
+            self.log_message("%s %s %s %s", self.command, self.path.partition("?")[0], code, size)
+
         def reply(self, status, body, media="application/json; charset=utf-8", cookie=None):
             if not isinstance(body, str):
                 body = json.dumps(body, ensure_ascii=False)
@@ -192,15 +199,19 @@ def handler_for(console):
             self.wfile.write(content)
 
         def route(self):
-            if not self.path.startswith(console.base_path + "/"):
+            path = self.path.partition("?")[0]
+            if not path.startswith(console.base_path + "/"):
                 return ""
-            return self.path[len(console.base_path):]
+            return path[len(console.base_path):]
 
-        def session_key(self):
+        def cookie_value(self, name):
             cookies = SimpleCookie()
             cookies.load(self.headers.get("Cookie", ""))
-            value = cookies.get("verra_operator")
+            value = cookies.get(name)
             return value.value if value else ""
+
+        def session_key(self):
+            return self.cookie_value("verra_operator")
 
         def token(self):
             with console.lock:
@@ -213,6 +224,83 @@ def handler_for(console):
             secure = "; Secure" if console.hosted else ""
             age = "; Max-Age=0" if expired else ""
             return f"verra_operator={token}; HttpOnly; SameSite=Strict; Path={console.base_path}/{secure}{age}"
+
+        def redirect(self, location, *cookies):
+            self.send_response(303)
+            self.send_header("Location", location)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Length", "0")
+            for cookie in cookies:
+                self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+
+        def login_cookie(self, value, age):
+            secure = "; Secure" if console.hosted else ""
+            return (f"verra_github_state={value}; HttpOnly; SameSite=Lax; "
+                    f"Path={console.base_path}/auth/github; Max-Age={age}{secure}")
+
+        def login_result(self, result, *cookies):
+            self.redirect(console.base_path + "/?login=" + result, self.login_cookie("", 0), *cookies)
+
+        def github_callback_url(self):
+            return console.origin + console.base_path + "/auth/github/callback"
+
+        def start_github_login(self):
+            if not console.github_login:
+                return self.login_result("unconfigured")
+            state = secrets.token_urlsafe(32)
+            verifier = secrets.token_urlsafe(48)
+            now = time.monotonic()
+            with console.lock:
+                console.login_attempts = {
+                    key: attempt for key, attempt in console.login_attempts.items() if attempt[1] > now
+                }
+                console.login_attempts.pop(self.cookie_value("verra_github_state"), None)
+                if len(console.login_attempts) >= 256:
+                    return self.login_result("unavailable")
+                console.login_attempts[state] = (verifier, now + 600)
+            self.redirect(console.github_login.authorize_url(self.github_callback_url(), state, verifier),
+                          self.login_cookie(state, 600))
+
+        def complete_github_login(self):
+            if not console.github_login:
+                return self.login_result("unconfigured")
+            try:
+                params = parse_qs(self.path.partition("?")[2], max_num_fields=12)
+            except ValueError:
+                return self.login_result("expired")
+            states = params.get("state", [])
+            state = states[0] if len(states) == 1 else ""
+            browser_state = self.cookie_value("verra_github_state")
+            if not state or not secrets.compare_digest(state.encode(), browser_state.encode()):
+                return self.login_result("expired")
+            with console.lock:
+                attempt = console.login_attempts.pop(state, None)
+            if not attempt or attempt[1] <= time.monotonic():
+                return self.login_result("expired")
+            codes = params.get("code", [])
+            if "error" in params or len(codes) != 1 or len(codes[0]) > 1024:
+                return self.login_result("cancelled")
+            try:
+                token, lifetime = console.github_login.exchange(self.github_callback_url(), codes[0], attempt[0])
+                identity = gate.actor(console.project, token)
+            except (ValueError, OSError, urllib.error.URLError):
+                return self.login_result("unavailable")
+            if console.hosted and not identity["admin"]:
+                return self.login_result("denied")
+            now = time.monotonic()
+            key = secrets.token_urlsafe(32)
+            with console.lock:
+                console.sessions = {
+                    session_key: session for session_key, session in console.sessions.items()
+                    if session["expires"] > now
+                }
+                console.sessions.pop(self.session_key(), None)
+                console.sessions[key] = {
+                    "token": token, "expires": now + lifetime, "admin": identity["admin"], "checked": now,
+                }
+            self.login_result("success", self.cookie(key))
 
         def hosted_access(self, token):
             if not console.hosted:
@@ -235,9 +323,14 @@ def handler_for(console):
             if not self.request_allowed():
                 return self.reply(403, {"error": "地址无效"})
             route = self.route()
+            if route == "/auth/github":
+                return self.start_github_login()
+            if route == "/auth/github/callback":
+                return self.complete_github_login()
             if route == "/":
                 html = (ROOT / "index.html").read_text().replace("__CSRF__", console.csrf)
                 html = html.replace("__BASE__", console.base_path).replace("__HOSTED__", str(console.hosted).lower())
+                html = html.replace("__GITHUB_LOGIN__", str(bool(console.github_login)).lower())
                 return self.reply(200, html, "text/html; charset=utf-8")
             if route == "/console.js":
                 return self.reply(200, (ROOT / "console.js").read_text(), "text/javascript; charset=utf-8")
@@ -268,7 +361,7 @@ def handler_for(console):
             if not self.request_allowed() or self.headers.get("Origin") != console.origin or not secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), console.csrf):
                 return self.reply(403, {"error": "请求来源无效"})
             route = self.route()
-            if route not in {"/api/action", "/api/login", "/api/logout"} or self.headers.get_content_type() != "application/json":
+            if route not in {"/api/action", "/api/logout"} or self.headers.get_content_type() != "application/json":
                 return self.reply(404, {"error": "无效请求"})
             try:
                 size = int(self.headers.get("Content-Length", "0"))
@@ -277,20 +370,6 @@ def handler_for(console):
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError("请求格式无效")
-                if route == "/api/login":
-                    token = data.get("token")
-                    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_]{20,300}", token):
-                        raise ValueError("请输入有效的 GitHub Access Token")
-                    identity = gate.actor(console.project, token)
-                    if console.hosted and not identity["admin"]:
-                        return self.reply(403, {"error": "此页面仅限业务仓库管理员"})
-                    key = secrets.token_urlsafe(32)
-                    with console.lock:
-                        console.sessions = {k: v for k, v in console.sessions.items() if v["expires"] > time.monotonic()}
-                        console.sessions.pop(self.session_key(), None)
-                        console.sessions[key] = {"token": token, "expires": time.monotonic() + 8 * 3600,
-                                                 "admin": identity["admin"], "checked": time.monotonic()}
-                    return self.reply(200, identity, cookie=self.cookie(key))
                 if route == "/api/logout":
                     with console.lock:
                         console.sessions.pop(self.session_key(), None)
@@ -306,7 +385,7 @@ def handler_for(console):
             except ValueError as error:
                 return self.reply(400, {"error": str(error)})
             except (OSError, urllib.error.URLError):
-                return self.reply(502, {"error": "GitHub 身份验证失败，请检查令牌的有效期和权限"})
+                return self.reply(502, {"error": "GitHub 身份验证失败，请重新登录"})
     return Handler
 
 
@@ -323,7 +402,12 @@ if __name__ == "__main__":
     if args.public_origin and (not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?", args.public_origin)
                                or not re.fullmatch(r"/[a-z0-9-]+", args.base_path)):
         parser.error("线上模式需要合法的 HTTPS origin 和独立的 base path")
-    console = Console(projects[args.project], args.port, args.public_origin, args.base_path)
+    client_id = os.environ.get("VERRA_GITHUB_APP_CLIENT_ID")
+    client_secret = os.environ.get("VERRA_GITHUB_APP_CLIENT_SECRET")
+    if bool(client_id) != bool(client_secret):
+        parser.error("请同时配置 GitHub App Client ID 和 Client Secret")
+    github_login = GitHubLogin(client_id, client_secret) if client_id else None
+    console = Console(projects[args.project], args.port, args.public_origin, args.base_path, github_login)
     print(console.origin, flush=True)
     with http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(console)) as server:
         server.serve_forever()
