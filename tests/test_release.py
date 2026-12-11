@@ -5,10 +5,12 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+import github_actions as actions
 import github_gate as gate
 import production as prod
 import release_manager as manager
@@ -220,6 +222,61 @@ class ConsoleTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             worker.join()
+
+
+class ActionsDeployTests(unittest.TestCase):
+    def setUp(self):
+        now = int(time.time())
+        self.claims = {
+            "iss": actions.ISSUER, "aud": actions.AUDIENCE, "repository_id": actions.REPOSITORY_ID,
+            "repository_owner_id": actions.OWNER_ID, "actor_id": actions.OWNER_ID,
+            "repository": actions.REPOSITORY, "ref": "refs/heads/main", "event_name": "workflow_dispatch",
+            "runner_environment": "github-hosted", "workflow_ref": f"{actions.REPOSITORY}/{actions.WORKFLOW}@refs/heads/main",
+            "iat": now, "nbf": now, "exp": now + 300, "sha": "a" * 40, "run_id": "42", "run_attempt": "1",
+        }
+
+    def credential(self, **overrides):
+        values = [{"alg": "RS256", "kid": "test"}, {**self.claims, **overrides}]
+        encoded = [base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=") for value in values]
+        return "Bearer " + ".".join([*encoded, "YWJj"])
+
+    def test_workflow_origin_is_checked_before_signature(self):
+        with patch.object(actions, "verify_signature") as verify:
+            for claims in ({"actor_id": "2"}, {"event_name": "pull_request"}, {"ref": "refs/heads/other"},
+                           {"workflow_ref": "another.yml"}, {"aud": "unrelated"}, {"exp": 1}):
+                with self.subTest(claims=claims), self.assertRaises(ValueError):
+                    actions.identity(self.credential(**claims))
+            verify.assert_not_called()
+            self.assertEqual(actions.identity(self.credential()), ("42", "1", "a" * 40))
+            verify.assert_called_once()
+            verify.side_effect = ValueError("Wrong signature")
+            with self.assertRaisesRegex(ValueError, "Wrong signature"):
+                actions.identity(self.credential())
+
+    def test_rerun_by_other_actor_is_denied(self):
+        run = {"id": 42, "run_attempt": 2, "head_sha": "a" * 40, "head_branch": "main",
+               "event": "workflow_dispatch", "triggering_actor": {"id": 2}}
+        with patch.object(gate, "api", return_value=run):
+            with self.assertRaisesRegex(ValueError, "仓库所有者"):
+                actions.require_owner_run("42", "2", "a" * 40)
+            run["triggering_actor"]["id"] = int(actions.OWNER_ID)
+            actions.require_owner_run("42", "2", "a" * 40)
+
+    def test_actions_failure_discards_candidate_after_rollback(self):
+        sha = "a" * 40
+        target = sha[:12]
+        old = "b" * 12
+        state = {"stable": old, "candidate": None, "releases": {target: {"ready": True}}}
+        with patch.object(prod, "stage", side_effect=lambda *args, **kwargs: state.update(candidate=target)), \
+                patch.object(prod, "promote", side_effect=ValueError("unhealthy")) as promote, \
+                patch.object(prod, "CURRENT", Path("/tmp") / old), patch.object(prod, "stop_canary"), \
+                patch.object(prod, "event"), patch.object(prod, "healthy") as healthy:
+            with self.assertRaisesRegex(ValueError, "已恢复并验证上一版本"):
+                prod.deploy_actions(state, sha, "unused", "unused")
+            promote.assert_called_once_with(state, target, via_canary=True, action="GitHub Actions 发布")
+            self.assertIsNone(state["candidate"])
+            self.assertFalse(state["releases"][target]["ready"])
+            self.assertEqual(healthy.call_count, 2)
 
 
 class ApprovalTests(unittest.TestCase):

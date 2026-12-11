@@ -206,6 +206,9 @@ def healthy(origin, release, tries=1):
             checks = [("/verravoile", 'id="venue-preview"')]
             if ota:
                 checks += [("/verravoile/listing", 'href="/verravoile/ota"'), ("/verravoile/ota", "关于场地</h2>")]
+            version = release / "public/deploy-version.json"
+            if version.is_file():
+                checks.append(("/verravoile/deploy-version.json", json.loads(version.read_text())["sha"]))
             for path, marker in checks:
                 request = urllib.request.Request(origin + path, headers={"Cache-Control": "no-cache", "User-Agent": "verra-release-manager"})
                 with urllib.request.urlopen(request, timeout=5) as response:
@@ -245,13 +248,18 @@ def start_canary(release):
         raise
 
 
-def stage(state, sha, directory, encoded_metadata):
+def stage(state, sha, directory, encoded_metadata, *, from_actions=False):
     if not SHA.fullmatch(sha) or not STAGE_PATH.fullmatch(directory):
         raise ValueError("候选提交或暂存目录无效")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,3000}", encoded_metadata):
         raise ValueError("审批记录无效")
     metadata = json.loads(base64.urlsafe_b64decode(encoded_metadata + "=" * (-len(encoded_metadata) % 4)))
-    if not isinstance(metadata.get("pr"), int) or metadata["pr"] <= 0 or not SHA.fullmatch(metadata.get("reviewHead", "")):
+    if from_actions:
+        if (metadata.get("branch") != "main"
+                or any(not re.fullmatch(r"[1-9][0-9]{0,19}", metadata.get(key, ""))
+                       for key in ("actionsRun", "actionsAttempt"))):
+            raise ValueError("GitHub Actions 发布记录无效")
+    elif not isinstance(metadata.get("pr"), int) or metadata["pr"] <= 0 or not SHA.fullmatch(metadata.get("reviewHead", "")):
         raise ValueError("审批记录无效")
     if state["candidate"]:
         raise ValueError("已有候选版本，请先发布或回滚以结束当前发布")
@@ -281,6 +289,8 @@ def stage(state, sha, directory, encoded_metadata):
             if build.exists():
                 shutil.rmtree(build)
     assert_migrations_ready(release)
+    if from_actions:
+        atomic(release / "public/deploy-version.json", json.dumps({"sha": sha}) + "\n")
     share_static(RELEASES / state["stable"])
     share_static(release)
     state["releases"][short] = {**metadata, "sha": sha}
@@ -345,7 +355,7 @@ def prepare_stable_cache(release):
     directory.symlink_to("/var/cache/verravoile-2")
 
 
-def promote(state, target, via_canary):
+def promote(state, target, via_canary, *, action=None):
     candidate = RELEASES / target
     old = state["stable"]
     if (target not in BASELINE and not state["releases"].get(target, {}).get("ready")) or not (candidate / ".next/BUILD_ID").is_file():
@@ -380,8 +390,39 @@ def promote(state, target, via_canary):
         event(state, "检查失败并回滚", old)
         raise
     state.update(stable=target, candidate=None, percent=0, since=0)
-    event(state, "手动发布" if via_canary else "回滚", target)
+    event(state, action or ("手动发布" if via_canary else "回滚"), target)
     stop_canary()
+
+
+def verify_actions(state, sha):
+    if not SHA.fullmatch(sha) or state["stable"] != sha[:12]:
+        raise ValueError("指定提交还没有上线")
+    release = RELEASES / state["stable"]
+    healthy("http://127.0.0.1:3100", release, 3)
+    healthy(PUBLIC, release, 3)
+
+
+def deploy_actions(state, sha, directory, metadata):
+    if not SHA.fullmatch(sha):
+        raise ValueError("提交格式无效")
+    if sha[:12] == state["stable"]:
+        verify_actions(state, sha)
+        return
+    stage(state, sha, directory, metadata, from_actions=True)
+    target = sha[:12]
+    previous = state["stable"]
+    try:
+        promote(state, target, via_canary=True, action="GitHub Actions 发布")
+    except Exception as error:
+        if CURRENT.resolve().name != previous:
+            raise
+        stop_canary()
+        state["releases"][target]["ready"] = False
+        state.update(candidate=None, percent=0, since=0)
+        event(state, "GitHub Actions 发布失败，保留上一版本", previous)
+        healthy("http://127.0.0.1:3100", RELEASES / previous, 10)
+        healthy(PUBLIC, RELEASES / previous, 3)
+        raise ValueError("上线验收失败，已恢复并验证上一版本") from error
 
 
 @contextmanager
@@ -402,6 +443,10 @@ def main():
             pass
         elif action == "stage" and len(args) == 3:
             stage(state, *args)
+        elif action == "deploy-actions" and len(args) == 3:
+            deploy_actions(state, *args)
+        elif action == "verify-actions" and len(args) == 1:
+            verify_actions(state, args[0])
         elif action == "advance" and not args:
             if state["percent"] not in (5, 25):
                 raise ValueError("请先启动发布，或从最高档位切换全量")

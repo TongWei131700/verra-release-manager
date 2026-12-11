@@ -59,7 +59,11 @@ ol{padding-left:22px;margin:0}li{padding:5px 0;font-size:14px}
       <h2>发布权限</h2>
       <p id="identity" class="muted">尚未验证 GitHub 身份。发布与回滚仅限业务仓库管理员。</p>
       <a id="login" class="login-link" href="__BASE__/auth/github" hidden>使用 GitHub 登录</a>
-      <p id="loginUnavailable" class="muted" hidden>管理员尚未配置 GitHub 登录。</p>
+      <form id="loginForm" hidden>
+        <label for="token">GitHub Access Token（备用）</label>
+        <input id="token" type="password" autocomplete="off" required>
+        <div class="actions"><button id="tokenLogin" type="submit">验证身份</button></div>
+      </form>
       <button id="logout" type="button" hidden>退出身份验证</button>
     </article>
     <article data-operator-only>

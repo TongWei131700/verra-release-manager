@@ -43,7 +43,7 @@ function renderIdentity() {
     ? identity.login + (identity.admin ? ' · 业务仓库管理员' : ' · 只读，当前账号无仓库管理员权限')
     : '尚未验证 GitHub 身份。发布与回滚仅限业务仓库管理员。';
   el('login').hidden = Boolean(identity.login) || !githubLoginEnabled;
-  el('loginUnavailable').hidden = Boolean(identity.login) || githubLoginEnabled;
+  el('loginForm').hidden = Boolean(identity.login) || githubLoginEnabled;
   el('logout').hidden = !identity.login;
   controls();
 }
@@ -150,6 +150,21 @@ async function submit(action, value = '') {
   }
 }
 
+el('loginForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  el('tokenLogin').disabled = true;
+  const token = el('token').value.trim();
+  el('token').value = '';
+  try {
+    identity = await request('/api/login', {token});
+    renderIdentity();
+    await Promise.all([loadBranches(), refresh()]);
+  } catch (error) {
+    message(error.message, true);
+  } finally {
+    el('tokenLogin').disabled = false;
+  }
+});
 el('logout').addEventListener('click', async () => {
   try {
     await request('/api/logout', {});
