@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
+from contextlib import nullcontext
 import tempfile
 import threading
 import time
@@ -261,6 +262,17 @@ class ActionsDeployTests(unittest.TestCase):
                 actions.require_owner_run("42", "2", "a" * 40)
             run["triggering_actor"]["id"] = int(actions.OWNER_ID)
             actions.require_owner_run("42", "2", "a" * 40)
+
+    def test_actions_build_downloads_the_verified_main_commit(self):
+        sha = "a" * 40
+        project = {"repository": actions.REPOSITORY, "ref": "main"}
+        with patch.object(actions, "require_owner_run"), patch.object(gate, "api", return_value={"object": {"sha": sha}}), \
+                patch.object(manager, "verify_ci") as ci, patch.object(manager, "remote", side_effect=[{"stable": "b" * 12}, {"stable": sha[:12]}]) as remote, \
+                patch.object(manager, "actions_source", return_value=nullcontext("/var/tmp/verra-release.testtest")) as source:
+            self.assertEqual(manager.deploy_from_actions(project, "42", "1", sha)["stable"], sha[:12])
+            ci.assert_called_once_with(project, sha)
+            source.assert_called_once_with(sha)
+            self.assertEqual(remote.call_args.args[1], "deploy-actions")
 
     def test_actions_failure_discards_candidate_after_rollback(self):
         sha = "a" * 40

@@ -276,7 +276,8 @@ def stage(state, sha, directory, encoded_metadata, *, from_actions=False):
         build = root / "build"
         run("runuser", "-u", "admin", "--", "mkdir", "--", str(build))
         try:
-            run("runuser", "-u", "admin", "--", "tar", "-xzf", str(archive), "-C", str(build))
+            archive_options = ["--strip-components=1"] if from_actions else []
+            run("runuser", "-u", "admin", "--", "tar", "-xzf", str(archive), "-C", str(build), *archive_options)
             assert_migrations_ready(build)
             for args in (("ci", "--no-audit", "--no-fund"), ("run", "build")):
                 run("runuser", "-u", "admin", "--", "env", "NEXT_PUBLIC_BASE_PATH=/verravoile",
