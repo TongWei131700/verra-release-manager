@@ -49,7 +49,7 @@ GitHub App 签发的用户令牌只保存在管理器服务内存里，会话最
 
 ## Docker 发布准备
 
-应用仓库的 `image-only` 工作流会验收并推送 GHCR 镜像。选择 `docker` 才会提交生产部署请求。生产支持原有 `systemd` 发布至首次切换，Docker 上线后由镜像发布与回滚入口接管。
+应用仓库的 `image-only` 工作流会验收并推送 GHCR 私有包 `verra-voile-v2-production`。选择 `docker` 才会提交生产部署请求。生产支持原有 `systemd` 发布至首次切换，Docker 上线后由镜像发布与回滚入口接管。
 
 - 安装 Docker Engine 和支持 `env_file.format: raw` 的 Compose 2.30 或更新版本。确认宿主机回环端口 3103、3104 可供 2.0 使用。
 - 通过受控渠道在服务器为专用 Docker 配置目录 `/etc/verravoile-2/docker-registry` 配置 GHCR 的只读权限。使用生产机仅管理员可读的 `/etc/verravoile-2/docker-runtime.env` 提供原业务数据库连接等设置，按 `KEY=value` 的原始格式配置。
