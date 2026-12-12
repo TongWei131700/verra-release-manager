@@ -444,7 +444,7 @@ def deploy_actions(state, sha, directory, metadata):
 
 DOCKER_CONFIG = Path("/etc/verravoile-2/docker-registry")
 DOCKER_ENV = Path("/etc/verravoile-2/docker-runtime.env")
-DOCKER_IMAGE = "ghcr.io/tongwei131700/verra-voile-v2-frontend"
+DOCKER_IMAGE = "ghcr.io/tongwei131700/verra-voile-v2-production"
 DOCKER_PORTS = (3103, 3104)
 IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
