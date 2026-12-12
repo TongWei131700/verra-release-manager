@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """2.0 production adapter, streamed over the existing operator SSH connection."""
 import base64
+import copy
 from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -111,11 +113,17 @@ def status(state):
     for path in sorted(RELEASES.iterdir(), key=lambda value: value.stat().st_mtime, reverse=True):
         if (path.name in BASELINE or state["releases"].get(path.name, {}).get("ready")) and (path / ".next/BUILD_ID").is_file():
             releases.append({"id": path.name, "branch": BASELINE.get(path.name), **state["releases"].get(path.name, {})})
-    return {**state, "releases": releases, "metrics": metrics(state["since"])}
+    docker = state.get("docker", {})
+    active = docker.get("active")
+    for item in (active, docker.get("previous")):
+        if item:
+            releases.insert(0, {"id": item["sha"][:12], "branch": "main · Docker", "ready": True, **item})
+    stable = active["sha"][:12] if active else state["stable"]
+    return {**state, "stable": stable, "releases": releases, "metrics": metrics(state["since"])}
 
 
-def nginx_map(percent):
-    if percent not in (0, *STEPS, 100):
+def nginx_map(percent, stable_port=3100):
+    if percent not in (0, *STEPS, 100) or stable_port not in (3100, *DOCKER_PORTS):
         raise ValueError("不支持的放量比例")
     if percent in (0, 100):
         target = "stable" if percent == 0 else "canary"
@@ -132,10 +140,10 @@ upstream verra2_release_canary {
     server 127.0.0.1:3100 backup;
 }
 log_format verra2_release '$msec $verra2_release_target $status $upstream_status';
-""" + split + "\n"
+""".replace("127.0.0.1:3100", f"127.0.0.1:{stable_port}") + split + "\n"
 
 
-def configure_traffic(percent):
+def configure_traffic(percent, *, stable_port=3100):
     previous = {path: path.read_text() if path.exists() else None for path in (NGINX_MAP, NGINX_PROXY, NGINX_ROUTE)}
     proxy = previous[NGINX_PROXY]
     route = previous[NGINX_ROUTE]
@@ -150,7 +158,7 @@ def configure_traffic(percent):
         proxy += "access_log /var/log/nginx/verravoile-2-release.log verra2_release;\n"
         proxy += "proxy_next_upstream error timeout http_502 http_503 http_504;\n"
     try:
-        for path, value in ((NGINX_MAP, nginx_map(percent)), (NGINX_PROXY, proxy), (NGINX_ROUTE, route)):
+        for path, value in ((NGINX_MAP, nginx_map(percent, stable_port)), (NGINX_PROXY, proxy), (NGINX_ROUTE, route)):
             atomic(path, value)
         run("/usr/sbin/nginx", "-t")
         run("systemctl", "reload", "nginx")
@@ -201,14 +209,18 @@ def share_static(release):
 
 def healthy(origin, release, tries=1):
     ota = (release / "app/ota/page.tsx").is_file()
-    for _ in range(tries):
+    checks = [("/verravoile", 'id="venue-preview"')]
+    if ota:
+        checks += [("/verravoile/listing", 'href="/verravoile/ota"'), ("/verravoile/ota", "关于场地</h2>")]
+    version = release / "public/deploy-version.json"
+    if version.is_file():
+        checks.append(("/verravoile/deploy-version.json", json.loads(version.read_text())["sha"]))
+    check_pages(origin, checks, tries)
+
+
+def check_pages(origin, checks, tries):
+    for attempt in range(tries):
         try:
-            checks = [("/verravoile", 'id="venue-preview"')]
-            if ota:
-                checks += [("/verravoile/listing", 'href="/verravoile/ota"'), ("/verravoile/ota", "关于场地</h2>")]
-            version = release / "public/deploy-version.json"
-            if version.is_file():
-                checks.append(("/verravoile/deploy-version.json", json.loads(version.read_text())["sha"]))
             for path, marker in checks:
                 request = urllib.request.Request(origin + path, headers={"Cache-Control": "no-cache", "User-Agent": "verra-release-manager"})
                 with urllib.request.urlopen(request, timeout=5) as response:
@@ -216,15 +228,19 @@ def healthy(origin, release, tries=1):
                         raise ValueError("健康检查缺少页面内容")
             return
         except (OSError, ValueError):
-            if tries > 1:
+            if attempt + 1 < tries:
                 time.sleep(1)
     raise ValueError("健康检查失败 " + origin)
 
 
 def assert_migrations_ready(release):
+    assert_migrations_applied({p.name for p in (release / "db/migrations").glob("*.sql")})
+
+
+def assert_migrations_applied(names):
     applied = capture("runuser", "-u", "postgres", "--", "psql", "-XAt", "-d", "verravoile2",
                       "-c", "SELECT name FROM schema_migrations").splitlines()
-    pending = {p.name for p in (release / "db/migrations").glob("*.sql")} - set(applied)
+    pending = names - set(applied)
     if pending:
         raise ValueError("请先单独审核并执行兼容性迁移：" + ", ".join(sorted(pending)))
 
@@ -426,6 +442,162 @@ def deploy_actions(state, sha, directory, metadata):
         raise ValueError("上线验收失败，已恢复并验证上一版本") from error
 
 
+DOCKER_CONFIG = Path("/etc/verravoile-2/docker-registry")
+DOCKER_ENV = Path("/etc/verravoile-2/docker-runtime.env")
+DOCKER_IMAGE = "ghcr.io/tongwei131700/verra-voile-v2-frontend"
+DOCKER_PORTS = (3103, 3104)
+IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def docker_command(*args):
+    return ["docker", "--config", str(DOCKER_CONFIG), *args]
+
+
+def docker_compose(release, *args):
+    port = release["port"]
+    directory = BASE / "docker" / str(port)
+    env = {**os.environ, "VERRA_IMAGE": DOCKER_IMAGE + "@" + release["digest"],
+           "VERRA_PORT": str(port), "VERRA_RUNTIME_ENV": str(DOCKER_ENV)}
+    command = docker_command("compose", "--env-file", "/dev/null", "--project-name", f"verra2-{port}",
+                             "--file", str(directory / "compose.yml"), *args)
+    return command, env
+
+
+def docker_health(origin, release, tries):
+    checks = [("/verravoile", 'id="venue-preview"'),
+              ("/verravoile/listing", 'href="/verravoile/ota"'),
+              ("/verravoile/ota", "关于场地</h2>"),
+              ("/verravoile/order", "修改单机位"),
+              ("/verravoile/deploy-version.json", release["sha"])]
+    check_pages(origin, checks, tries)
+
+
+def stable_health(state, release, public=False):
+    origin = PUBLIC if public else f"http://127.0.0.1:{release['port'] if release else 3100}"
+    if release:
+        docker_health(origin, release, 3)
+    else:
+        healthy(origin, RELEASES / state["stable"], 3)
+
+
+def assert_image_migrations(directory, sha):
+    with tarfile.open(Path(directory) / "source.tar.gz", "r:gz") as archive:
+        names = {parts[-1] for member in archive.getmembers() if member.isfile()
+                 and len(parts := PurePosixPath(member.name).parts) == 4
+                 and parts[0] == "verra-voile-v2-frontend-" + sha
+                 and parts[1:3] == ("db", "migrations") and parts[-1].endswith(".sql")}
+    if not names:
+        raise ValueError("GitHub 提交归档缺少数据库迁移清单")
+    assert_migrations_applied(names)
+
+
+def start_docker_release(release):
+    directory = BASE / "docker" / str(release["port"])
+    directory.mkdir(parents=True, exist_ok=True, mode=0o750)
+    compose = globals().get("PRODUCTION_COMPOSE")
+    if compose is None:
+        compose = Path(__file__).with_name("production-compose.yml").read_text()
+    atomic(directory / "compose.yml", compose)
+    image = DOCKER_IMAGE + "@" + release["digest"]
+    run(*docker_command("pull", image), timeout=240)
+    revision = capture(*docker_command("image", "inspect", "--format",
+                                      '{{index .Config.Labels "org.opencontainers.image.revision"}}', image))
+    if revision != release["sha"]:
+        raise ValueError("镜像与经过 CI 验证的提交不一致")
+    command, env = docker_compose(release, "up", "-d", "--pull", "never", "--force-recreate", "--wait", "--wait-timeout", "75")
+    run(*command, env=env, timeout=100)
+    docker_health(f"http://127.0.0.1:{release['port']}", release, 5)
+    command, env = docker_compose(release, "ps", "-q", "app")
+    container = subprocess.check_output(command, env=env, text=True, timeout=30).strip()
+    if not re.fullmatch(r"[0-9a-f]{12,64}", container):
+        raise ValueError("无法定位候选容器")
+    with tempfile.TemporaryDirectory(dir=directory) as folder:
+        release_directory = Path(folder)
+        (release_directory / ".next").mkdir()
+        run(*docker_command("cp", container + ":/app/.next/static", str(release_directory / ".next/static")))
+        share_static(release_directory)
+
+
+def stop_docker_release(release):
+    command, env = docker_compose(release, "down")
+    run(*command, env=env, timeout=45)
+
+
+def switch_docker_traffic(state, target, previous, action):
+    prior = previous["port"] if previous else 3100
+    target_port = target["port"] if target else 3100
+    stable_health(state, target)
+    if not previous:
+        share_static(RELEASES / state["stable"])
+    configure_traffic(0, stable_port=target_port)
+    snapshot = copy.deepcopy(state)
+    try:
+        stable_health(state, target, public=True)
+        state["docker"] = {"active": target, "previous": previous}
+        status_id = target["sha"][:12] if target else state["stable"]
+        event(state, action, status_id)
+    except Exception as error:
+        state.clear()
+        state.update(snapshot)
+        configure_traffic(0, stable_port=prior)
+        stable_health(state, previous, public=True)
+        raise ValueError("上线验收失败，已恢复并验证上一版本") from error
+
+
+def deploy_image(state, sha, image_digest, directory):
+    if not SHA.fullmatch(sha) or not IMAGE_DIGEST.fullmatch(image_digest) or not STAGE_PATH.fullmatch(directory):
+        raise ValueError("镜像部署参数格式无效")
+    if state["candidate"] or state["percent"]:
+        raise ValueError("已有 2.0 候选版本，请先结束当前发布")
+    if not DOCKER_ENV.is_file() or not (DOCKER_CONFIG / "config.json").is_file():
+        raise ValueError("生产容器环境或 GHCR 只读凭据尚未配置")
+    active = state.get("docker", {}).get("active")
+    if active and active["sha"] == sha and active["digest"] == image_digest:
+        stable_health(state, active)
+        stable_health(state, active, public=True)
+        return
+    assert_image_migrations(directory, sha)
+    port = next(port for port in DOCKER_PORTS if not active or port != active["port"])
+    candidate = {"sha": sha, "digest": image_digest, "port": port}
+    older = state.get("docker", {}).get("previous")
+    if older and older["port"] == port:
+        # This slot is reused for the next candidate. The active container remains the rollback target.
+        state["docker"]["previous"] = None
+        event(state, "重用 Docker 候选端口", sha[:12])
+    started = False
+    switched = False
+    try:
+        started = True
+        start_docker_release(candidate)
+        switched = True
+        switch_docker_traffic(state, candidate, active, "Docker 发布")
+    except Exception as error:
+        config = NGINX_MAP.read_text() if NGINX_MAP.exists() else ""
+        if started and (not switched or f"upstream verra2_release_stable {{ server 127.0.0.1:{port}; }}" not in config):
+            try:
+                stop_docker_release(candidate)
+            except (OSError, subprocess.SubprocessError):
+                print("候选容器清理失败", file=sys.stderr)
+        stable_health(state, active, public=True)
+        if isinstance(error, subprocess.SubprocessError):
+            raise ValueError("镜像拉取或容器启动失败，当前线上版本已验证") from error
+        raise
+
+
+def rollback_image(state, target_id):
+    current = state.get("docker", {}).get("active")
+    previous = state.get("docker", {}).get("previous")
+    if target_id == state["stable"]:
+        target = None
+    elif previous and target_id == previous["sha"][:12]:
+        target = previous
+    else:
+        raise ValueError("仅可回滚到上一已验收镜像或保留的 systemd 版本")
+    if target == current:
+        raise ValueError("指定版本已经在线上")
+    switch_docker_traffic(state, target, current, "Docker 回滚")
+
+
 @contextmanager
 def lock():
     with open("/run/lock/verravoile-2-release.lock", "a") as pointer:
@@ -442,6 +614,12 @@ def main():
         state = read_state()
         if action == "status" and not args:
             pass
+        elif action == "deploy-image" and len(args) == 3:
+            deploy_image(state, *args)
+        elif action == "rollback" and len(args) == 1 and RELEASE_ID.fullmatch(args[0]) and state.get("docker", {}).get("active"):
+            rollback_image(state, args[0])
+        elif state.get("docker", {}).get("active"):
+            raise ValueError("生产正在使用 Docker，请使用镜像发布或回滚")
         elif action == "stage" and len(args) == 3:
             stage(state, *args)
         elif action == "deploy-actions" and len(args) == 3:
@@ -474,6 +652,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError) as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)

@@ -95,6 +95,53 @@ class ProductionTests(unittest.TestCase):
             self.assertEqual(state["percent"], 0)
 
 
+
+class DockerProductionTests(unittest.TestCase):
+    def test_docker_port_is_limited_to_2_0_slots(self):
+        self.assertIn("127.0.0.1:3103;", prod.nginx_map(0, 3103))
+        with self.assertRaises(ValueError):
+            prod.nginx_map(0, 5432)
+
+    def test_failed_public_check_restores_systemd_target(self):
+        state = {"stable": "1" * 12, "releases": {}}
+        candidate = {"sha": "2" * 40, "digest": "sha256:" + "a" * 64, "port": 3103}
+        with patch.object(prod, "share_static"), patch.object(prod, "event") as record, \
+                patch.object(prod, "configure_traffic") as traffic, \
+                patch.object(prod, "stable_health", side_effect=[None, ValueError("public down"), None]):
+            with self.assertRaisesRegex(ValueError, "已恢复"):
+                prod.switch_docker_traffic(state, candidate, None, "Docker 发布")
+        self.assertEqual([call.kwargs["stable_port"] for call in traffic.call_args_list], [3103, 3100])
+        self.assertNotIn("docker", state)
+        record.assert_not_called()
+
+    def test_success_records_image_and_preserves_systemd_pointer(self):
+        stable = "1" * 12
+        state = {"stable": stable}
+        active = {"sha": "2" * 40, "digest": "sha256:" + "a" * 64, "port": 3103}
+        target = {"sha": "3" * 40, "digest": "sha256:" + "b" * 64, "port": 3104}
+        with patch.object(prod, "configure_traffic") as traffic, patch.object(prod, "event") as record, \
+                patch.object(prod, "stable_health"):
+            prod.switch_docker_traffic(state, target, active, "Docker 发布")
+        traffic.assert_called_once_with(0, stable_port=3104)
+        self.assertEqual(state["stable"], stable)
+        self.assertEqual(state["docker"], {"active": target, "previous": active})
+        record.assert_called_once_with(state, "Docker 发布", target["sha"][:12])
+
+    def test_route_requires_ci_and_forwards_digest_from_authorized_run(self):
+        sha = "1" * 40
+        digest = "sha256:" + "a" * 64
+        directory = "/var/tmp/verra-release.ABCDef01"
+        with patch.object(actions, "require_owner_run") as actor, \
+                patch.object(gate, "api", return_value={"object": {"sha": sha}}), \
+                patch.object(manager, "verify_ci") as ci, \
+                patch.object(manager, "actions_source", return_value=nullcontext(directory)), \
+                patch.object(manager, "remote") as remote:
+            manager.deploy_from_actions({}, "42", "1", sha, digest)
+        actor.assert_called_once_with("42", "1", sha)
+        ci.assert_called_once_with({}, sha, require_image=True)
+        remote.assert_called_once_with({}, "deploy-image", f"{sha} {digest} {directory}")
+
+
 class ConsoleTests(unittest.TestCase):
     def test_public_ci_requires_both_jobs(self):
         sha = "1" * 40
