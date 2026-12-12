@@ -46,3 +46,12 @@ GitHub App 签发的用户令牌只保存在管理器服务内存里，会话最
 ## 验证
 
 `python3 -m unittest discover -s tests -v`。运行前请保留生产现有版本与回滚点；先用隔离的 Nginx 实例和模拟上游验证各档，再在真实候选版本上进行放量。
+
+## Docker 发布准备
+
+应用仓库的 `image-only` 工作流会验收并推送 GHCR 镜像。选择 `docker` 才会提交生产部署请求。生产支持原有 `systemd` 发布至首次切换，Docker 上线后由镜像发布与回滚入口接管。
+
+- 安装 Docker Engine 和支持 `env_file.format: raw` 的 Compose 2.30 或更新版本。确认宿主机回环端口 3103、3104 可供 2.0 使用。
+- 通过受控渠道在服务器为专用 Docker 配置目录 `/etc/verravoile-2/docker-registry` 配置 GHCR 的只读权限。使用生产机仅管理员可读的 `/etc/verravoile-2/docker-runtime.env` 提供原业务数据库连接等设置，按 `KEY=value` 的原始格式配置。
+- 发布服务使用 `production-compose.yml`，仅绑定回环地址。两个端口轮换，旧镜像的哈希静态资源和原 systemd 版本继续保留。部署回执包含提交与镜像摘要。
+- 首次切换保留 `verravoile-2.service` 和它当前指向的版本至少七天。发布管理台可选择回滚到上一镜像或原 systemd 版本。新镜像启动时，当前线上目标继续服务。

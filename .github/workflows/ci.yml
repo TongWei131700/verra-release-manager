@@ -21,3 +21,10 @@ jobs:
             sudo apt-get install -y nginx
           fi
           python3 tests/nginx_smoke.py
+      - name: 校验生产 Compose 配置
+        env:
+          VERRA_IMAGE: ghcr.io/tongwei131700/verra-voile-v2-frontend@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          VERRA_PORT: '3103'
+        run: |
+          export VERRA_RUNTIME_ENV="$(mktemp)"
+          docker compose --file production-compose.yml config --quiet

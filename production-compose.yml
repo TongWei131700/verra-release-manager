@@ -1,0 +1,24 @@
+services:
+  app:
+    image: ${VERRA_IMAGE:?release image digest is required}
+    network_mode: host
+    env_file:
+      - path: ${VERRA_RUNTIME_ENV:?server runtime settings are required}
+        format: raw
+    environment:
+      HOSTNAME: 127.0.0.1
+      PORT: ${VERRA_PORT:?loopback port is required}
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 700m
+    cpus: 1
+    pids_limit: 128
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:' + process.env.PORT + '/verravoile/deploy-version.json').then(r => { if (!r.ok) process.exitCode = 1; }).catch(() => { process.exitCode = 1; })"]
+      interval: 15s
+      timeout: 4s
+      retries: 4
+      start_period: 15s

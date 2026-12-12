@@ -42,7 +42,7 @@ def ssh(project, remote, **options):
     return command(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", project["ssh"], remote], **options)
 
 
-def verify_ci(project, sha, token=None):
+def verify_ci(project, sha, token=None, *, require_image=False):
     base = "/repos/" + project["repository"] + "/actions"
     result = gate.api(base + "/workflows/ci.yml/runs?event=push&branch=" + project["ref"] + "&head_sha=" + sha, token)
     runs = result["workflow_runs"]
@@ -52,12 +52,16 @@ def verify_ci(project, sha, token=None):
     passed = {job["name"] for job in jobs if job["conclusion"] == "success"}
     if not REQUIRED_JOBS <= passed:
         raise ValueError("默认路径与 /verravoile 必须同时通过 CI")
+    if require_image and "image-smoke" not in passed:
+        raise ValueError("当前提交尚未通过 Docker 镜像验收")
     return runs[0]["html_url"]
 
 
 def remote(project, action, argument=""):
     argv = ["sudo", "-n", "/usr/bin/python3", "-", action, *argument.split()]
-    options = {"input": (ROOT / "production.py").read_text(), "text": True,
+    adapter = (ROOT / "production.py").read_text()
+    compose = (ROOT / "production-compose.yml").read_text()
+    options = {"input": "PRODUCTION_COMPOSE = " + repr(compose) + "\n" + adapter, "text": True,
                "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
     try:
         result = (command(argv, **options) if project.get("transport") == "local"
@@ -134,11 +138,15 @@ def actions_source(sha):
         folder.rmdir()
 
 
-def deploy_from_actions(project, run_id, attempt, sha):
+def deploy_from_actions(project, run_id, attempt, sha, image_digest=None):
     actions.require_owner_run(run_id, attempt, sha)
     ref = gate.api(f"/repos/{actions.REPOSITORY}/git/ref/heads/main")
     if ref["object"]["sha"] != sha:
         raise ValueError("只允许部署当前 main 提交")
+    if image_digest:
+        verify_ci(project, sha, require_image=True)
+        with actions_source(sha) as directory:
+            return remote(project, "deploy-image", " ".join((sha, image_digest, directory)))
     verify_ci(project, sha)
     state = remote(project, "status")
     if state["stable"] == sha[:12]:
@@ -209,28 +217,33 @@ class Console:
         self.job = job
         threading.Thread(target=self.work, args=(job, operation, args), daemon=True).start()
 
-    def start_actions(self, key):
+    def start_actions(self, key, image_digest=None):
         with self.lock:
             if key in self.actions_jobs:
+                if self.actions_jobs[key]["imageDigest"] != image_digest:
+                    raise ValueError("同一工作流运行不能更换镜像摘要")
                 return self.actions_result(key)
-            job = {"action": "actions-deploy"}
-            self.start_job(job, deploy_from_actions, self.project, *key)
+            job = {"action": "actions-deploy", "imageDigest": image_digest}
+            self.start_job(job, deploy_from_actions, self.project, *key, image_digest)
             self.actions_jobs[key] = job
             if len(self.actions_jobs) > 30:
                 del self.actions_jobs[next(iter(self.actions_jobs))]
             return self.actions_result(key)
 
-    def actions_result(self, key):
+    def actions_result(self, key, *, image=None):
         job = self.actions_jobs.get(key)
-        if job is None:
+        if job is None or (image is not None and bool(job["imageDigest"]) != image):
             raise ValueError("未找到此 GitHub Actions 部署")
-        return {field: job[field] for field in ("running", "message", "ok") if field in job}
+        return {field: job[field] for field in ("running", "message", "ok", "sha", "digest") if field in job}
 
     def work(self, job, operation, args):
         try:
             state = operation(*args)
             result = {"ok": True, "message": "部署完成，线上验收通过" if job["action"] == "actions-deploy" else "操作完成",
                       "state": state}
+            if job.get("imageDigest"):
+                release = state["docker"]["active"]
+                result.update(sha=release["sha"], digest=release["digest"])
         except (ValueError, OSError, subprocess.SubprocessError, urllib.error.URLError) as error:
             print(type(error).__name__, str(error), flush=True)
             result = {"ok": False, "message": str(error)[:400]}
@@ -385,7 +398,7 @@ def handler_for(console):
                     return admin
             return False
 
-        def actions_request(self, start):
+        def actions_request(self, start, *, image=False):
             if (not console.hosted or console.project.get("transport") != "local"
                     or console.project.get("repository") != actions.REPOSITORY):
                 return self.reply(404, {"error": "页面不存在"})
@@ -395,9 +408,17 @@ def handler_for(console):
                 return self.reply(403, {"error": "GitHub Actions 身份校验失败"})
             try:
                 if start:
-                    return self.reply(202, console.start_actions(key))
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not (0 < size <= 256 if image else size == 0):
+                        return self.reply(400, {"error": "镜像请求格式无效"})
+                    data = json.loads(self.rfile.read(size)) if size else {}
+                    digest = data.get("imageDigest") if isinstance(data, dict) else None
+                    if image and (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                                 or set(data) != {"imageDigest"}):
+                        return self.reply(400, {"error": "镜像摘要格式无效"})
+                    return self.reply(202, console.start_actions(key, digest))
                 with console.lock:
-                    result = console.actions_result(key)
+                    result = console.actions_result(key, image=image)
                 return self.reply(200, result)
             except ValueError as error:
                 return self.reply(409 if start else 404, {"error": str(error)})
@@ -406,8 +427,8 @@ def handler_for(console):
             if not self.request_allowed():
                 return self.reply(403, {"error": "地址无效"})
             route = self.route()
-            if route == "/api/actions/deploy":
-                return self.actions_request(False)
+            if route in ("/api/actions/deploy", "/api/actions/deploy-image"):
+                return self.actions_request(False, image=route.endswith("-image"))
             if route == "/auth/github":
                 return self.start_github_login()
             if route == "/auth/github/callback":
@@ -443,8 +464,9 @@ def handler_for(console):
             return self.reply(404, {"error": "页面不存在"})
 
         def do_POST(self):
-            if self.request_allowed() and self.route() == "/api/actions/deploy":
-                return self.actions_request(True)
+            route = self.route()
+            if self.request_allowed() and route in ("/api/actions/deploy", "/api/actions/deploy-image"):
+                return self.actions_request(True, image=route.endswith("-image"))
             if not self.request_allowed() or self.headers.get("Origin") != console.origin or not secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), console.csrf):
                 return self.reply(403, {"error": "请求来源无效"})
             route = self.route()
