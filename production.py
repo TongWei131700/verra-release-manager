@@ -470,7 +470,7 @@ def docker_health(origin, release, tries):
     checks = [("/verravoile", 'id="venue-preview"'),
               ("/verravoile/listing", 'href="/verravoile/ota"'),
               ("/verravoile/ota", "关于场地</h2>"),
-              ("/verravoile/order", "修改单机位"),
+              ("/verravoile/order", "设计表汇总</h1>"),
               ("/verravoile/deploy-version.json", release["sha"])]
     check_pages(origin, checks, tries)
 
