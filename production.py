@@ -442,7 +442,6 @@ def deploy_actions(state, sha, directory, metadata):
         raise ValueError("上线验收失败，已恢复并验证上一版本") from error
 
 
-DOCKER_CONFIG = Path("/etc/verravoile-2/docker-registry")
 DOCKER_ENV = Path("/etc/verravoile-2/docker-runtime.env")
 DOCKER_IMAGE = "ghcr.io/tongwei131700/verra-voile-v2-production"
 DOCKER_PORTS = (3103, 3104)
@@ -450,7 +449,7 @@ IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def docker_command(*args):
-    return ["docker", "--config", str(DOCKER_CONFIG), *args]
+    return ["docker", *args]
 
 
 def docker_compose(release, *args):
@@ -491,7 +490,14 @@ def assert_image_migrations(directory, sha):
     assert_migrations_applied(names)
 
 
-def start_docker_release(release):
+def pull_docker_image(image, token):
+    with tempfile.TemporaryDirectory(prefix="verra2-ghcr-", dir="/run") as config:
+        auth = base64.b64encode(("TongWei131700:" + token).encode()).decode()
+        atomic(Path(config) / "config.json", json.dumps({"auths": {"ghcr.io": {"auth": auth}}}), mode=0o600)
+        run("docker", "--config", config, "pull", image, timeout=240)
+
+
+def start_docker_release(release, token):
     directory = BASE / "docker" / str(release["port"])
     directory.mkdir(parents=True, exist_ok=True, mode=0o750)
     compose = globals().get("PRODUCTION_COMPOSE")
@@ -499,7 +505,7 @@ def start_docker_release(release):
         compose = Path(__file__).with_name("production-compose.yml").read_text()
     atomic(directory / "compose.yml", compose)
     image = DOCKER_IMAGE + "@" + release["digest"]
-    run(*docker_command("pull", image), timeout=240)
+    pull_docker_image(image, token)
     revision = capture(*docker_command("image", "inspect", "--format",
                                       '{{index .Config.Labels "org.opencontainers.image.revision"}}', image))
     if revision != release["sha"]:
@@ -549,8 +555,11 @@ def deploy_image(state, sha, image_digest, directory):
         raise ValueError("镜像部署参数格式无效")
     if state["candidate"] or state["percent"]:
         raise ValueError("已有 2.0 候选版本，请先结束当前发布")
-    if not DOCKER_ENV.is_file() or not (DOCKER_CONFIG / "config.json").is_file():
-        raise ValueError("生产容器环境或 GHCR 只读凭据尚未配置")
+    if not DOCKER_ENV.is_file():
+        raise ValueError("生产容器运行环境尚未配置")
+    token = globals().get("REGISTRY_PULL_TOKEN")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{20,4096}", token):
+        raise ValueError("缺少本次工作流的 GHCR 只读令牌")
     active = state.get("docker", {}).get("active")
     if active and active["sha"] == sha and active["digest"] == image_digest:
         stable_health(state, active)
@@ -568,7 +577,7 @@ def deploy_image(state, sha, image_digest, directory):
     switched = False
     try:
         started = True
-        start_docker_release(candidate)
+        start_docker_release(candidate, token)
         switched = True
         switch_docker_traffic(state, candidate, active, "Docker 发布")
     except Exception as error:
