@@ -127,19 +127,35 @@ class DockerProductionTests(unittest.TestCase):
         self.assertEqual(state["docker"], {"active": target, "previous": active})
         record.assert_called_once_with(state, "Docker 发布", target["sha"][:12])
 
+    def test_corrupt_encrypted_archive_stops_before_loading(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "docker").mkdir()
+            (root / "image.cms").write_bytes(b"not the approved encrypted archive")
+            with patch.object(prod, "BASE", root), patch.object(prod, "run") as command:
+                with self.assertRaisesRegex(ValueError, "摘要"):
+                    prod.load_docker_image(folder, "b" * 64)
+            command.assert_not_called()
+            self.assertEqual(list((root / "docker").iterdir()), [])
+
     def test_route_requires_ci_and_forwards_digest_from_authorized_run(self):
         sha = "1" * 40
         digest = "sha256:" + "a" * 64
         directory = "/var/tmp/verra-release.ABCDef01"
+        image = {"imageDigest": digest, "archiveId": "37", "archiveSha": "b" * 64,
+                 "imageId": "sha256:" + "c" * 64, "archiveToken": "ghs_" + "t" * 36}
         with patch.object(actions, "require_owner_run") as actor, \
                 patch.object(gate, "api", return_value={"object": {"sha": sha}}), \
                 patch.object(manager, "verify_ci") as ci, \
                 patch.object(manager, "actions_source", return_value=nullcontext(directory)), \
+                patch.object(manager, "actions_image_archive", return_value=nullcontext()) as archive, \
                 patch.object(manager, "remote") as remote:
-            manager.deploy_from_actions({}, "42", "1", sha, digest, "ghs_" + "t" * 36)
+            manager.deploy_from_actions({}, "42", "1", sha, image)
         actor.assert_called_once_with("42", "1", sha)
         ci.assert_called_once_with({}, sha, require_image=True)
-        remote.assert_called_once_with({}, "deploy-image", f"{sha} {digest} {directory}", pull_token="ghs_" + "t" * 36)
+        archive.assert_called_once_with(directory, "42", sha, image)
+        remote.assert_called_once_with({}, "deploy-image",
+                                       f"{sha} {digest} {directory} {image['archiveSha']} {image['imageId']}")
 
 
 class ConsoleTests(unittest.TestCase):

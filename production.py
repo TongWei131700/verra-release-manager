@@ -455,8 +455,12 @@ def docker_command(*args):
 def docker_compose(release, *args):
     port = release["port"]
     directory = BASE / "docker" / str(port)
-    env = {**os.environ, "VERRA_IMAGE": DOCKER_IMAGE + "@" + release["digest"],
-           "VERRA_PORT": str(port), "VERRA_RUNTIME_ENV": str(DOCKER_ENV)}
+    cpuset = Path("/sys/fs/cgroup/cpuset.cpus.effective").read_text().strip()
+    first_cpu = re.match(r"[0-9]+", cpuset)
+    if not first_cpu:
+        raise ValueError("服务器没有可分配给容器的 CPU")
+    env = {**os.environ, "VERRA_IMAGE": DOCKER_IMAGE + ":" + release["sha"],
+           "VERRA_PORT": str(port), "VERRA_RUNTIME_ENV": str(DOCKER_ENV), "VERRA_CPUSET": first_cpu.group()}
     command = docker_command("compose", "--env-file", "/dev/null", "--project-name", f"verra2-{port}",
                              "--file", str(directory / "compose.yml"), *args)
     return command, env
@@ -490,22 +494,33 @@ def assert_image_migrations(directory, sha):
     assert_migrations_applied(names)
 
 
-def pull_docker_image(image, token):
-    with tempfile.TemporaryDirectory(prefix="verra2-ghcr-", dir="/run") as config:
-        auth = base64.b64encode(("TongWei131700:" + token).encode()).decode()
-        atomic(Path(config) / "config.json", json.dumps({"auths": {"ghcr.io": {"auth": auth}}}), mode=0o600)
-        run("docker", "--config", config, "pull", image, timeout=240)
+def load_docker_image(directory, archive_sha):
+    encrypted = Path(directory) / "image.cms"
+    config = DOCKER_ENV.parent
+    with tempfile.TemporaryDirectory(prefix="verra2-image-", dir=BASE / "docker") as folder:
+        # Copy into a root-only directory before verification and decryption.
+        source = Path(folder) / "sealed.cms"
+        shutil.copyfile(encrypted, source)
+        if digest(source).hex() != archive_sha:
+            raise ValueError("加密镜像摘要与工作流回执不一致")
+        archive = Path(folder) / "image.tar.gz"
+        run("openssl", "cms", "-decrypt", "-binary", "-inform", "DER", "-in", str(source),
+            "-recip", str(config / "image-transport.pem"), "-inkey", str(config / "image-transport.key"),
+            "-out", str(archive), timeout=90)
+        run(*docker_command("load", "-i", str(archive)), timeout=180)
 
 
-def start_docker_release(release, token):
+def start_docker_release(release, archive_directory, archive_sha, image_id):
     directory = BASE / "docker" / str(release["port"])
     directory.mkdir(parents=True, exist_ok=True, mode=0o750)
     compose = globals().get("PRODUCTION_COMPOSE")
     if compose is None:
         compose = Path(__file__).with_name("production-compose.yml").read_text()
     atomic(directory / "compose.yml", compose)
-    image = DOCKER_IMAGE + "@" + release["digest"]
-    pull_docker_image(image, token)
+    image = DOCKER_IMAGE + ":" + release["sha"]
+    load_docker_image(archive_directory, archive_sha)
+    if capture(*docker_command("image", "inspect", "--format", "{{.Id}}", image)) != image_id:
+        raise ValueError("载入的镜像 ID 与通过验收的镜像不一致")
     revision = capture(*docker_command("image", "inspect", "--format",
                                       '{{index .Config.Labels "org.opencontainers.image.revision"}}', image))
     if revision != release["sha"]:
@@ -550,16 +565,14 @@ def switch_docker_traffic(state, target, previous, action):
         raise ValueError("上线验收失败，已恢复并验证上一版本") from error
 
 
-def deploy_image(state, sha, image_digest, directory):
-    if not SHA.fullmatch(sha) or not IMAGE_DIGEST.fullmatch(image_digest) or not STAGE_PATH.fullmatch(directory):
+def deploy_image(state, sha, image_digest, directory, archive_sha, image_id):
+    if (not SHA.fullmatch(sha) or not IMAGE_DIGEST.fullmatch(image_digest) or not STAGE_PATH.fullmatch(directory)
+            or not re.fullmatch(r"[0-9a-f]{64}", archive_sha) or not IMAGE_DIGEST.fullmatch(image_id)):
         raise ValueError("镜像部署参数格式无效")
     if state["candidate"] or state["percent"]:
         raise ValueError("已有 2.0 候选版本，请先结束当前发布")
     if not DOCKER_ENV.is_file():
         raise ValueError("生产容器运行环境尚未配置")
-    token = globals().get("REGISTRY_PULL_TOKEN")
-    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{20,4096}", token):
-        raise ValueError("缺少本次工作流的 GHCR 只读令牌")
     active = state.get("docker", {}).get("active")
     if active and active["sha"] == sha and active["digest"] == image_digest:
         stable_health(state, active)
@@ -577,7 +590,7 @@ def deploy_image(state, sha, image_digest, directory):
     switched = False
     try:
         started = True
-        start_docker_release(candidate, token)
+        start_docker_release(candidate, directory, archive_sha, image_id)
         switched = True
         switch_docker_traffic(state, candidate, active, "Docker 发布")
     except Exception as error:
@@ -589,7 +602,7 @@ def deploy_image(state, sha, image_digest, directory):
                 print("候选容器清理失败", file=sys.stderr)
         stable_health(state, active, public=True)
         if isinstance(error, subprocess.SubprocessError):
-            raise ValueError("镜像拉取或容器启动失败，当前线上版本已验证") from error
+            raise ValueError("镜像载入或容器启动失败，当前线上版本已验证") from error
         raise
 
 
@@ -623,7 +636,7 @@ def main():
         state = read_state()
         if action == "status" and not args:
             pass
-        elif action == "deploy-image" and len(args) == 3:
+        elif action == "deploy-image" and len(args) == 5:
             deploy_image(state, *args)
         elif action == "rollback" and len(args) == 1 and RELEASE_ID.fullmatch(args[0]) and state.get("docker", {}).get("active"):
             rollback_image(state, args[0])

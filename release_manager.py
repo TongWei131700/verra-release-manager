@@ -10,11 +10,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.error
+import zipfile
 from urllib.parse import parse_qs, urlsplit
 
 import github_gate as gate
@@ -57,13 +59,11 @@ def verify_ci(project, sha, token=None, *, require_image=False):
     return runs[0]["html_url"]
 
 
-def remote(project, action, argument="", *, pull_token=None):
+def remote(project, action, argument=""):
     argv = ["sudo", "-n", "/usr/bin/python3", "-", action, *argument.split()]
     adapter = (ROOT / "production.py").read_text()
     compose = (ROOT / "production-compose.yml").read_text()
     source = "PRODUCTION_COMPOSE = " + repr(compose) + "\n"
-    if pull_token:
-        source += "REGISTRY_PULL_TOKEN = " + repr(pull_token) + "\n"
     options = {"input": source + adapter, "text": True,
                "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
     try:
@@ -141,15 +141,49 @@ def actions_source(sha):
         folder.rmdir()
 
 
-def deploy_from_actions(project, run_id, attempt, sha, image_digest=None, pull_token=None):
+@contextmanager
+def actions_image_archive(directory, run_id, sha, image):
+    path = f"/repos/{actions.REPOSITORY}/actions/artifacts/{image['archiveId']}"
+    token = image["archiveToken"]
+    metadata = gate.api(path, token)
+    workflow = metadata.get("workflow_run") or {}
+    if (metadata.get("expired") is not False or metadata.get("name") != "verra-production-image"
+            or str(workflow.get("id")) != run_id or workflow.get("head_sha") != sha
+            or not 0 < (metadata.get("size_in_bytes") or 0) <= 536870912):
+        raise ValueError("无法确认加密镜像与发起发布的工作流一致")
+    folder = Path(directory)
+    archive = folder / "image.zip"
+    encrypted = folder / "image.cms"
+    try:
+        # curl drops Authorization when redirecting to GitHub's artifact storage host.
+        command(["curl", "--config", "-", "--fail", "--silent", "--show-error", "--location",
+                 "--max-time", "360", "--max-filesize", "536870912", "--output", str(archive),
+                 "https://api.github.com" + path + "/zip"],
+                input=f'header = "Authorization: Bearer {token}"\n', text=True)
+        with zipfile.ZipFile(archive) as payload:
+            files = payload.infolist()
+            if len(files) != 1 or files[0].filename != "verra-image.cms" or not 0 < files[0].file_size <= 536870912:
+                raise ValueError("加密镜像归档的内容不符合预期")
+            with payload.open(files[0]) as source, encrypted.open("xb") as output:
+                shutil.copyfileobj(source, output)
+        yield
+    except (subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+        raise ValueError("从 GitHub 下载加密镜像产物失败") from error
+    finally:
+        archive.unlink(missing_ok=True)
+        encrypted.unlink(missing_ok=True)
+
+
+def deploy_from_actions(project, run_id, attempt, sha, image=None):
     actions.require_owner_run(run_id, attempt, sha)
     ref = gate.api(f"/repos/{actions.REPOSITORY}/git/ref/heads/main")
     if ref["object"]["sha"] != sha:
         raise ValueError("只允许部署当前 main 提交")
-    if image_digest:
+    if image:
         verify_ci(project, sha, require_image=True)
-        with actions_source(sha) as directory:
-            return remote(project, "deploy-image", " ".join((sha, image_digest, directory)), pull_token=pull_token)
+        with actions_source(sha) as directory, actions_image_archive(directory, run_id, sha, image):
+            return remote(project, "deploy-image", " ".join((
+                sha, image["imageDigest"], directory, image["archiveSha"], image["imageId"])))
     verify_ci(project, sha)
     state = remote(project, "status")
     if state["stable"] == sha[:12]:
@@ -220,14 +254,16 @@ class Console:
         self.job = job
         threading.Thread(target=self.work, args=(job, operation, args), daemon=True).start()
 
-    def start_actions(self, key, image_digest=None, pull_token=None):
+    def start_actions(self, key, image=None):
+        image_digest = image["imageDigest"] if image else None
+        archive_id = image["archiveId"] if image else None
         with self.lock:
             if key in self.actions_jobs:
-                if self.actions_jobs[key]["imageDigest"] != image_digest:
+                if (self.actions_jobs[key]["imageDigest"], self.actions_jobs[key]["archiveId"]) != (image_digest, archive_id):
                     raise ValueError("同一工作流运行不能更换镜像摘要")
                 return self.actions_result(key)
-            job = {"action": "actions-deploy", "imageDigest": image_digest}
-            self.start_job(job, deploy_from_actions, self.project, *key, image_digest, pull_token)
+            job = {"action": "actions-deploy", "imageDigest": image_digest, "archiveId": archive_id}
+            self.start_job(job, deploy_from_actions, self.project, *key, image)
             self.actions_jobs[key] = job
             if len(self.actions_jobs) > 30:
                 del self.actions_jobs[next(iter(self.actions_jobs))]
@@ -412,16 +448,18 @@ def handler_for(console):
             try:
                 if start:
                     size = int(self.headers.get("Content-Length", "0"))
-                    if not (0 < size <= 4608 if image else size == 0):
+                    if not (0 < size <= 4800 if image else size == 0):
                         return self.reply(400, {"error": "镜像请求格式无效"})
                     data = json.loads(self.rfile.read(size)) if size else {}
-                    digest = data.get("imageDigest") if isinstance(data, dict) else None
-                    token = data.get("registryToken") if isinstance(data, dict) else None
-                    if image and (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
-                                  or not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{20,4096}", token)
-                                  or set(data) != {"imageDigest", "registryToken"}):
-                        return self.reply(400, {"error": "镜像摘要或只读令牌格式无效"})
-                    return self.reply(202, console.start_actions(key, digest, token))
+                    if image:
+                        formats = {"imageDigest": r"sha256:[0-9a-f]{64}", "imageId": r"sha256:[0-9a-f]{64}",
+                                   "archiveId": r"[1-9][0-9]{0,19}", "archiveSha": r"[0-9a-f]{64}",
+                                   "archiveToken": r"[A-Za-z0-9_.-]{20,4096}"}
+                        if not isinstance(data, dict) or data.keys() != formats.keys() or any(
+                                not isinstance(data[key], str) or not re.fullmatch(pattern, data[key])
+                                for key, pattern in formats.items()):
+                            return self.reply(400, {"error": "加密镜像参数格式无效"})
+                    return self.reply(202, console.start_actions(key, data if image else None))
                 with console.lock:
                     result = console.actions_result(key, image=image)
                 return self.reply(200, result)

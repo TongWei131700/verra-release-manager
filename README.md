@@ -52,6 +52,6 @@ GitHub App 签发的用户令牌只保存在管理器服务内存里，会话最
 应用仓库的 `image-only` 工作流会验收并推送 GHCR 私有包 `verra-voile-v2-production`。选择 `docker` 才会提交生产部署请求。生产支持原有 `systemd` 发布至首次切换，Docker 上线后由镜像发布与回滚入口接管。
 
 - 安装 Docker Engine 和支持 `env_file.format: raw` 的 Compose 2.30 或更新版本。确认宿主机回环端口 3103、3104 可供 2.0 使用。
-- 生产 Docker 工作流通过 OIDC 验证后提供本次任务的 GHCR 只读令牌。服务器只在拉取时创建仅 root 可读的临时凭据文件。使用生产机仅管理员可读的 `/etc/verravoile-2/docker-runtime.env` 提供原业务数据库连接等设置，按 `KEY=value` 的原始格式配置。
+- 生产 Docker 工作流通过 OIDC 验证后提供本次任务的 Actions 产物只读令牌。服务器校验密文摘要，使用本机 root 持有的私钥解密镜像，再载入 Docker。使用生产机仅管理员可读的 `/etc/verravoile-2/docker-runtime.env` 提供原业务数据库连接等设置，按 `KEY=value` 的原始格式配置。
 - 发布服务使用 `production-compose.yml`，仅绑定回环地址。两个端口轮换，旧镜像的哈希静态资源和原 systemd 版本继续保留。部署回执包含提交与镜像摘要。
 - 首次切换保留 `verravoile-2.service` 和它当前指向的版本至少七天。发布管理台可选择回滚到上一镜像或原 systemd 版本。新镜像启动时，当前线上目标继续服务。

@@ -14,7 +14,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     mem_limit: 700m
-    cpus: 1
+    cpuset: ${VERRA_CPUSET:-0}
     pids_limit: 128
     healthcheck:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:' + process.env.PORT + '/verravoile/deploy-version.json').then(r => { if (!r.ok) process.exitCode = 1; }).catch(() => { process.exitCode = 1; })"]
