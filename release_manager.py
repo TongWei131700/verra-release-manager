@@ -57,11 +57,14 @@ def verify_ci(project, sha, token=None, *, require_image=False):
     return runs[0]["html_url"]
 
 
-def remote(project, action, argument=""):
+def remote(project, action, argument="", *, pull_token=None):
     argv = ["sudo", "-n", "/usr/bin/python3", "-", action, *argument.split()]
     adapter = (ROOT / "production.py").read_text()
     compose = (ROOT / "production-compose.yml").read_text()
-    options = {"input": "PRODUCTION_COMPOSE = " + repr(compose) + "\n" + adapter, "text": True,
+    source = "PRODUCTION_COMPOSE = " + repr(compose) + "\n"
+    if pull_token:
+        source += "REGISTRY_PULL_TOKEN = " + repr(pull_token) + "\n"
+    options = {"input": source + adapter, "text": True,
                "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
     try:
         result = (command(argv, **options) if project.get("transport") == "local"
@@ -138,7 +141,7 @@ def actions_source(sha):
         folder.rmdir()
 
 
-def deploy_from_actions(project, run_id, attempt, sha, image_digest=None):
+def deploy_from_actions(project, run_id, attempt, sha, image_digest=None, pull_token=None):
     actions.require_owner_run(run_id, attempt, sha)
     ref = gate.api(f"/repos/{actions.REPOSITORY}/git/ref/heads/main")
     if ref["object"]["sha"] != sha:
@@ -146,7 +149,7 @@ def deploy_from_actions(project, run_id, attempt, sha, image_digest=None):
     if image_digest:
         verify_ci(project, sha, require_image=True)
         with actions_source(sha) as directory:
-            return remote(project, "deploy-image", " ".join((sha, image_digest, directory)))
+            return remote(project, "deploy-image", " ".join((sha, image_digest, directory)), pull_token=pull_token)
     verify_ci(project, sha)
     state = remote(project, "status")
     if state["stable"] == sha[:12]:
@@ -217,14 +220,14 @@ class Console:
         self.job = job
         threading.Thread(target=self.work, args=(job, operation, args), daemon=True).start()
 
-    def start_actions(self, key, image_digest=None):
+    def start_actions(self, key, image_digest=None, pull_token=None):
         with self.lock:
             if key in self.actions_jobs:
                 if self.actions_jobs[key]["imageDigest"] != image_digest:
                     raise ValueError("同一工作流运行不能更换镜像摘要")
                 return self.actions_result(key)
             job = {"action": "actions-deploy", "imageDigest": image_digest}
-            self.start_job(job, deploy_from_actions, self.project, *key, image_digest)
+            self.start_job(job, deploy_from_actions, self.project, *key, image_digest, pull_token)
             self.actions_jobs[key] = job
             if len(self.actions_jobs) > 30:
                 del self.actions_jobs[next(iter(self.actions_jobs))]
@@ -409,14 +412,16 @@ def handler_for(console):
             try:
                 if start:
                     size = int(self.headers.get("Content-Length", "0"))
-                    if not (0 < size <= 256 if image else size == 0):
+                    if not (0 < size <= 4608 if image else size == 0):
                         return self.reply(400, {"error": "镜像请求格式无效"})
                     data = json.loads(self.rfile.read(size)) if size else {}
                     digest = data.get("imageDigest") if isinstance(data, dict) else None
+                    token = data.get("registryToken") if isinstance(data, dict) else None
                     if image and (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
-                                 or set(data) != {"imageDigest"}):
-                        return self.reply(400, {"error": "镜像摘要格式无效"})
-                    return self.reply(202, console.start_actions(key, digest))
+                                  or not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{20,4096}", token)
+                                  or set(data) != {"imageDigest", "registryToken"}):
+                        return self.reply(400, {"error": "镜像摘要或只读令牌格式无效"})
+                    return self.reply(202, console.start_actions(key, digest, token))
                 with console.lock:
                     result = console.actions_result(key, image=image)
                 return self.reply(200, result)

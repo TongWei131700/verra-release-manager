@@ -136,10 +136,10 @@ class DockerProductionTests(unittest.TestCase):
                 patch.object(manager, "verify_ci") as ci, \
                 patch.object(manager, "actions_source", return_value=nullcontext(directory)), \
                 patch.object(manager, "remote") as remote:
-            manager.deploy_from_actions({}, "42", "1", sha, digest)
+            manager.deploy_from_actions({}, "42", "1", sha, digest, "ghs_" + "t" * 36)
         actor.assert_called_once_with("42", "1", sha)
         ci.assert_called_once_with({}, sha, require_image=True)
-        remote.assert_called_once_with({}, "deploy-image", f"{sha} {digest} {directory}")
+        remote.assert_called_once_with({}, "deploy-image", f"{sha} {digest} {directory}", pull_token="ghs_" + "t" * 36)
 
 
 class ConsoleTests(unittest.TestCase):
